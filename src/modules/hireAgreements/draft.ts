@@ -1,0 +1,164 @@
+// The hire agreement belongs to its quotation (migration 0011):
+// - every new quotation gets a blank Draft agreement numbered with the quotation number;
+// - marking the quotation Lost deletes its agreement; reopening it creates a new blank Draft.
+import type { Principal } from '../../auth/principal.js';
+import type { TxClient } from '../../db/tx.js';
+import { AppError } from '../../errors.js';
+import { recordAudit } from '../shared/audit.js';
+
+export interface AgreementSnapshots {
+  issuerSnapshot: Record<string, unknown>;
+  customerSnapshot: Record<string, unknown>;
+  vatRate: string;
+}
+
+/** Lessor (company) and hirer (customer) identity fields shown on the agreement, frozen when they are taken. */
+export async function agreementSnapshots(tx: TxClient, orgId: string, customerId: string): Promise<AgreementSnapshots> {
+  const org = await tx.query<{
+    name: string; address: string; tax_registration_no: string | null; trade_license: string | null;
+    phone: string | null; email: string | null; vat_rate: string;
+  }>('SELECT name, address, tax_registration_no, trade_license, phone, email, vat_rate FROM organizations WHERE id = $1', [orgId]);
+  const cust = await tx.query<{
+    customer_code: string; name: string; address: string; billing_address: string | null; tax_registration_no: string | null;
+    attn: string | null; email: string | null; phone: string;
+  }>(
+    'SELECT customer_code, name, address, billing_address, tax_registration_no, attn, email, phone FROM customers WHERE id = $1',
+    [customerId],
+  );
+  const o = org.rows[0];
+  const c = cust.rows[0];
+  if (!o || !c) throw new AppError('INTERNAL_ERROR', 'Agreement parties could not be read');
+  return {
+    issuerSnapshot: {
+      name: o.name, address: o.address, taxRegistrationNo: o.tax_registration_no, tradeLicense: o.trade_license,
+      attention: null, email: o.email, contact: o.phone,
+    },
+    customerSnapshot: {
+      customerCode: c.customer_code, name: c.name, address: c.address, billingAddress: c.billing_address,
+      taxRegistrationNo: c.tax_registration_no, attention: c.attn, email: c.email, contact: c.phone,
+    },
+    vatRate: o.vat_rate,
+  };
+}
+
+/** Inserts the blank Draft agreement of a quotation (number = quotation number). Returns its id. */
+export async function createDraftAgreement(
+  tx: TxClient,
+  principal: Principal,
+  quotation: { id: string; customer_id: string; quotation_no: string },
+  correlationId: string,
+): Promise<string> {
+  const snap = await agreementSnapshots(tx, principal.orgId, quotation.customer_id);
+  const ins = await tx.query<{ id: string }>(
+    `INSERT INTO hire_agreements (org_id, quotation_id, customer_id, agreement_no, agreement_date, status, issuer_snapshot,
+        customer_snapshot, capacity, working_height, hire_duration, created_by, updated_by)
+     VALUES ($1, $2, $3, $4, (now() AT TIME ZONE 'UTC')::date, 'Draft', $5::jsonb, $6::jsonb, '', '', '', $7, $7)
+     RETURNING id`,
+    [
+      principal.orgId, quotation.id, quotation.customer_id, quotation.quotation_no,
+      JSON.stringify(snap.issuerSnapshot), JSON.stringify(snap.customerSnapshot), principal.userId,
+    ],
+  );
+  const id = ins.rows[0].id;
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId,
+    action: 'hire_agreement.created',
+    entityType: 'hire_agreement',
+    entityId: id,
+    correlationId,
+    reason: 'Automatic: created with the quotation',
+    after: { quotationId: quotation.id, agreementNo: quotation.quotation_no, status: 'Draft' },
+  });
+  return id;
+}
+
+/** True once the agreement is filled in, sent/received/not Draft, or LPOs, bookings, invoices or documents refer to it. */
+export async function agreementInUse(tx: TxClient, quotationId: string): Promise<boolean> {
+  const res = await tx.query(
+    `SELECT 1 FROM hire_agreements h
+      WHERE h.quotation_id = $1 AND h.status <> 'Cancelled'
+        AND (h.status <> 'Draft' OR h.hire_start_date IS NOT NULL OR h.sent_at IS NOT NULL OR h.received_at IS NOT NULL
+             OR EXISTS (SELECT 1 FROM customer_lpos l WHERE l.hire_agreement_id = h.id)
+             OR EXISTS (SELECT 1 FROM bookings b WHERE b.hire_agreement_id = h.id)
+             OR EXISTS (SELECT 1 FROM invoices i WHERE i.hire_agreement_id = h.id)
+             OR EXISTS (SELECT 1 FROM documents d WHERE d.hire_agreement_id = h.id))
+      LIMIT 1`,
+    [quotationId],
+  );
+  return (res.rowCount ?? 0) > 0;
+}
+
+/** After the quotation's customer changed (cascaded by the FK), refresh the unused Draft's hirer snapshot. */
+export async function refreshAgreementCustomer(tx: TxClient, orgId: string, quotationId: string, customerId: string): Promise<void> {
+  const snap = await agreementSnapshots(tx, orgId, customerId);
+  await tx.query(
+    `UPDATE hire_agreements SET customer_snapshot = $2::jsonb, updated_at = now(), row_version = row_version + 1
+      WHERE quotation_id = $1 AND status <> 'Cancelled'`,
+    [quotationId, JSON.stringify(snap.customerSnapshot)],
+  );
+}
+
+/**
+ * Deletes every hire agreement of a quotation that is being marked Lost. Planner bookings must be cancelled first
+ * (a live booking holds a machine). Cancelled bookings and LPOs keep their rows and lose the agreement link;
+ * the agreement's documents (versions and file links) are deleted with it. The uploaded files themselves remain.
+ */
+export async function deleteAgreementsForLost(
+  tx: TxClient,
+  principal: Principal,
+  quotationId: string,
+  correlationId: string,
+): Promise<void> {
+  const agreements = await tx.query<{ id: string; agreement_no: string; status: string }>(
+    'SELECT id, agreement_no, status FROM hire_agreements WHERE quotation_id = $1 FOR UPDATE',
+    [quotationId],
+  );
+  if (agreements.rows.length === 0) return;
+  const ids = agreements.rows.map((a) => a.id);
+  const live = await tx.query<{ reference: string }>(
+    "SELECT reference FROM bookings WHERE hire_agreement_id = ANY($1::uuid[]) AND status <> 'Cancelled' ORDER BY reference",
+    [ids],
+  );
+  if (live.rows.length > 0) {
+    throw new AppError(
+      'BUSINESS_RULE',
+      `Cancel the planner bookings first: ${live.rows.map((r) => r.reference).join(', ')}`,
+      { phase: 'bookings_active' },
+    );
+  }
+  const invoices = await tx.query('SELECT 1 FROM invoices WHERE hire_agreement_id = ANY($1::uuid[]) LIMIT 1', [ids]);
+  if ((invoices.rowCount ?? 0) > 0) {
+    throw new AppError('BUSINESS_RULE', 'The hire agreement has invoices and cannot be deleted', { phase: 'invoiced' });
+  }
+  await tx.query(
+    'UPDATE bookings SET hire_agreement_id = NULL, updated_at = now(), row_version = row_version + 1 WHERE hire_agreement_id = ANY($1::uuid[])',
+    [ids],
+  );
+  await tx.query(
+    'UPDATE customer_lpos SET hire_agreement_id = NULL, updated_at = now(), row_version = row_version + 1 WHERE hire_agreement_id = ANY($1::uuid[])',
+    [ids],
+  );
+  const docs = await tx.query<{ id: string }>('SELECT id FROM documents WHERE hire_agreement_id = ANY($1::uuid[])', [ids]);
+  if (docs.rows.length > 0) {
+    const docIds = docs.rows.map((d) => d.id);
+    await tx.query('UPDATE documents SET current_version_id = NULL WHERE id = ANY($1::uuid[])', [docIds]);
+    await tx.query(
+      'DELETE FROM document_files WHERE document_version_id IN (SELECT id FROM document_versions WHERE document_id = ANY($1::uuid[]))',
+      [docIds],
+    );
+    await tx.query('DELETE FROM document_versions WHERE document_id = ANY($1::uuid[])', [docIds]);
+    await tx.query('DELETE FROM documents WHERE id = ANY($1::uuid[])', [docIds]);
+  }
+  await tx.query('DELETE FROM hire_agreements WHERE id = ANY($1::uuid[])', [ids]);
+  for (const a of agreements.rows) {
+    await recordAudit(tx, principal.orgId, {
+      actorUserId: principal.userId,
+      action: 'hire_agreement.deleted',
+      entityType: 'hire_agreement',
+      entityId: a.id,
+      correlationId,
+      reason: 'Automatic: quotation marked Lost',
+      before: { agreementNo: a.agreement_no, status: a.status },
+    });
+  }
+}

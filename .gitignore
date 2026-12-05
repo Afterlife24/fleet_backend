@@ -1,0 +1,12 @@
+node_modules
+dist
+*.tsbuildinfo
+.env*
+!.env.example
+.DS_Store
+.dev-credentials.json
+.dev-auth-secret
+.local-storage/
+storage-local/
+build-artifacts/
+*.zip
