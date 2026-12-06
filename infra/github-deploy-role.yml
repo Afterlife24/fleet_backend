@@ -4,7 +4,9 @@ Description: IAM role that GitHub Actions assumes (OIDC) to deploy fleet_backend
 Parameters:
   GitHubRepo:
     Type: String
-    Default: Afterlife24/fleet_backend
+    # This repo uses GitHub's immutable OIDC subject, so the claim is repo:<owner>@<owner-id>/<repo>@<repo-id>:ref:...
+    # Show it with: gh api repos/Afterlife24/fleet_backend/actions/oidc/customization/sub --jq .sub_claim_prefix
+    Default: Afterlife24@173400477/fleet_backend@1484988088
   GitHubBranch:
     Type: String
     Default: main
