@@ -18,7 +18,8 @@
     "package:aws": "tsx scripts/packageAws.ts",
     "db:bootstrap:rds": "tsx scripts/rdsBootstrap.ts",
     "db:migrate:rds": "tsx scripts/migrateRds.ts",
-    "user:add": "tsx scripts/userAdd.ts"
+    "user:add": "tsx scripts/userAdd.ts",
+    "seed:org-demo": "tsx scripts/seedOrgDemo.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1178.0",
