@@ -16,12 +16,14 @@ permissions:
 
 env:
   AWS_REGION: ap-south-1
-  APP_PUBLIC_URL: https://d3k6uopdq3bto4.cloudfront.net
+  AWS_ACCOUNT_ID: '796197769743'
+  DATA_STACK: fleet-data-prod
+  SITE_STACK: fleet-frontend-prod
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -45,8 +47,26 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::915449292096:role/fleet-backend-github-deploy
+          role-to-assume: arn:aws:iam::${{ env.AWS_ACCOUNT_ID }}:role/fleet-backend-github-deploy
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Look up database and site settings
+        run: |
+          out() { aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text 2>/dev/null || true; }
+          {
+            echo "DB_HOST=$(out "$DATA_STACK" DbEndpoint)"
+            echo "DB_PORT=$(out "$DATA_STACK" DbPort)"
+            echo "MASTER_SECRET_ARN=$(out "$DATA_STACK" MasterSecretArn)"
+            echo "APP_SECRET_ARN=$(out "$DATA_STACK" AppSecretArn)"
+            echo "MIGRATOR_SECRET_ARN=$(out "$DATA_STACK" MigratorSecretArn)"
+            echo "APP_PUBLIC_URL=$(out "$SITE_STACK" SiteUrl)"
+          } >> "$GITHUB_ENV"
+
+      - name: Create database roles and database (idempotent)
+        run: npm run db:bootstrap:rds
+
+      - name: Run database migrations
+        run: npm run db:migrate:rds
 
       - name: Deploy with Serverless Framework
         run: npx --yes serverless@3 deploy --stage prod

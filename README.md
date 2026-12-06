@@ -24,11 +24,34 @@ next to this one as `../frontend`, and are skipped otherwise.
 
 ## Deploy
 
-Live API: https://d3k6uopdq3bto4.cloudfront.net/api/v1 (AWS Lambda + API Gateway HTTP API, ap-south-1).
-Every push to `main` runs `.github/workflows/deploy.yml`: typecheck, tests, build, `serverless deploy`.
-AWS access uses GitHub OIDC (role `fleet-backend-github-deploy`, defined in `infra/github-deploy-role.yml`).
-The Lambda entry point is `src/lambda.ts`; settings are in `serverless.yml`. The database and OIDC settings there
-are placeholders until a database and identity provider are connected.
+Live API: https://d19fig1bl2t74s.cloudfront.net/api/v1 (AWS Lambda + API Gateway HTTP API, ap-south-1).
+Every push to `main` runs `.github/workflows/deploy.yml`: typecheck, tests, build, database bootstrap and
+migrations (RDS), then `serverless deploy`. AWS access uses GitHub OIDC (role `fleet-backend-github-deploy`,
+defined in `infra/github-deploy-role.yml`). The Lambda entry point is `src/lambda.ts`; settings are in `serverless.yml`.
+
+AWS account `796197769743`, region `ap-south-1`. Infrastructure stacks (CloudFormation, `infra/`):
+
+| Stack | Template | What it holds |
+|---|---|---|
+| `fleet-data-prod` | `database.yml` | RDS PostgreSQL 16 (`db.t4g.micro`), passwords in Secrets Manager (`fleet/prod/db-*`) |
+| `fleet-auth-prod` | `cognito.yml` | Cognito user pool and web client (the API's OIDC issuer) |
+| `fleet-backend-api-prod` | `serverless.yml` | Lambda, HTTP API, uploads bucket |
+
+The database accepts connections from any address on port 5432, but only over verified TLS with generated 32-character
+passwords (the Lambda has no fixed IP). Narrow `AllowedCidr` in `database.yml`, or move the Lambda into a VPC, to restrict it.
+
+### Create the first user (and company)
+
+Sign-in is invite only. With AWS credentials for the account:
+
+```powershell
+$env:AWS_REGION='ap-south-1'; $env:USER_POOL_ID='<UserPoolId of fleet-auth-prod>'
+$env:DB_HOST='<DbEndpoint of fleet-data-prod>'; $env:MIGRATOR_SECRET_ARN='<MigratorSecretArn of fleet-data-prod>'
+$env:USER_PASSWORD='<10+ chars with upper, lower and a digit>'
+npm run user:add -- --email jane@example.com --name "Jane Doe" --company "Example Rentals LLC"
+```
+
+Later users of the same company: `npm run user:add -- --email sam@example.com --name "Sam Lee" --role "Sales Manager" --org-code example-rentals-llc`.
 
 ### Elastic Beanstalk (alternative)
 

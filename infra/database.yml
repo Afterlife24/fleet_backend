@@ -1,0 +1,122 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Fleet backend database - RDS for PostgreSQL (db.t4g.micro) with generated passwords in Secrets Manager.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the database (the default VPC).
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: At least two subnets in different Availability Zones.
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: >-
+      Source range allowed to reach PostgreSQL (port 5432). The Lambda runs outside a VPC and has no fixed IP, and the
+      CI runner changes IP on every run, so the default is open. Every connection must use TLS and a generated
+      password. Narrow this (or move the Lambda into a VPC) to lock the database down.
+  InstanceClass:
+    Type: String
+    Default: db.t4g.micro
+  AllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+
+Resources:
+  # Generated passwords. Punctuation is excluded so the values are safe inside a connection URL.
+  MasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: fleet/prod/db-master
+      Description: RDS master user (administration only; not used by the application).
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fleet_admin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  AppSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: fleet/prod/db-app
+      Description: Runtime role fleet_app (least privilege, row-level security applies).
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fleet_app"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  MigratorSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: fleet/prod/db-migrator
+      Description: Migration role fleet_migrator (owns the schema; used only by the deploy pipeline and admin scripts).
+      GenerateSecretString:
+        SecretStringTemplate: '{"username":"fleet_migrator"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Fleet database - PostgreSQL
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          CidrIp: !Ref AllowedCidr
+          Description: PostgreSQL over TLS
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Fleet database subnets
+      SubnetIds: !Ref SubnetIds
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Fleet PostgreSQL 16 - TLS required
+      Family: postgres16
+      Parameters:
+        rds.force_ssl: '1'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: fleet-prod-db
+      Engine: postgres
+      EngineVersion: '16.16'
+      DBInstanceClass: !Ref InstanceClass
+      AllocatedStorage: !Ref AllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MasterUsername: fleet_admin
+      MasterUserPassword: !Sub '{{resolve:secretsmanager:${MasterSecret}:SecretString:password}}'
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      VPCSecurityGroups:
+        - !GetAtt DbSecurityGroup.GroupId
+      DBParameterGroupName: !Ref DbParameterGroup
+      PubliclyAccessible: true
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: true
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+  DbPort:
+    Value: !GetAtt Database.Endpoint.Port
+  MasterSecretArn:
+    Value: !Ref MasterSecret
+  AppSecretArn:
+    Value: !Ref AppSecret
+  MigratorSecretArn:
+    Value: !Ref MigratorSecret

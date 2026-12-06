@@ -13,14 +13,18 @@ provider:
     NODE_ENV: production
     HOST: 0.0.0.0
     APP_PUBLIC_URL: ${env:APP_PUBLIC_URL, 'https://example.com'}
-    # No database or identity provider is connected yet. These values pass startup validation only;
-    # replace them with real ones (and set DATABASE_CA_FILE if needed) before using any data endpoint.
-    DATABASE_URL: ${env:DATABASE_URL, 'postgres://fleet_app:not-configured@db.not-configured.invalid:5432/fleet'}
+    # Database (stack fleet-data-prod). The password is read from Secrets Manager at runtime (src/lambda.ts).
+    DB_SECRET_ARN: ${cf:fleet-data-prod.AppSecretArn}
+    DB_HOST: ${cf:fleet-data-prod.DbEndpoint}
+    DB_PORT: ${cf:fleet-data-prod.DbPort}
+    DB_NAME: fleet
     DATABASE_SSL_MODE: verify-full
+    DATABASE_CA_FILE: /var/task/certs/rds-global-bundle.pem
+    # Sign-in (stack fleet-auth-prod): Amazon Cognito user pool.
     AUTH_MODE: oidc
-    OIDC_ISSUER: ${env:OIDC_ISSUER, 'https://idp.not-configured.invalid/'}
-    OIDC_AUDIENCE: ${env:OIDC_AUDIENCE, 'fleet-api'}
-    OIDC_JWKS_URL: ${env:OIDC_JWKS_URL, 'https://idp.not-configured.invalid/.well-known/jwks.json'}
+    OIDC_ISSUER: ${cf:fleet-auth-prod.Issuer}
+    OIDC_AUDIENCE: ${cf:fleet-auth-prod.ClientId}
+    OIDC_JWKS_URL: ${cf:fleet-auth-prod.JwksUrl}
     STORAGE_DRIVER: s3
     S3_BUCKET: !Ref UploadsBucket
     S3_KEY_PREFIX: uploads/
@@ -39,6 +43,9 @@ provider:
           Action:
             - s3:ListBucket
           Resource: !GetAtt UploadsBucket.Arn
+        - Effect: Allow
+          Action: secretsmanager:GetSecretValue
+          Resource: ${cf:fleet-data-prod.AppSecretArn}
 
 functions:
   api:
@@ -76,9 +83,11 @@ package:
     - '!src/**'
     - '!scripts/**'
     - '!migrations/**'
+    - '!infra/**'
     - '!.git/**'
     - '!.env*'
     - '!.platform/**'
     - '!build-artifacts/**'
     - '!dist/**/*.map'
     - '!*.zip'
+    - 'certs/rds-global-bundle.pem'
