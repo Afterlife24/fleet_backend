@@ -58,11 +58,16 @@ async function main(): Promise<void> {
   try {
     for (const role of [migrator, app]) {
       const exists = await client.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role.username]);
-      const verb = exists.rowCount === 0 ? 'CREATE' : 'ALTER';
-      await client.query(
-        `${verb} ROLE ${quoteIdent(role.username)} LOGIN PASSWORD ${quoteLiteral(role.password)} ` +
-          'NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
-      );
+      if (exists.rowCount === 0) {
+        await client.query(
+          `CREATE ROLE ${quoteIdent(role.username)} LOGIN PASSWORD ${quoteLiteral(role.password)} ` +
+            'NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS',
+        );
+      } else {
+        // Only the password is changed on a rerun. PostgreSQL 16 lets only roles that have BYPASSRLS change that
+        // attribute, and the RDS master user does not, so the attributes are not re-applied here.
+        await client.query(`ALTER ROLE ${quoteIdent(role.username)} PASSWORD ${quoteLiteral(role.password)}`);
+      }
       console.log(`role ${role.username}: ${exists.rowCount === 0 ? 'created' : 'updated'}`);
     }
 
