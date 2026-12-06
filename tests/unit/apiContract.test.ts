@@ -110,7 +110,8 @@ function extractCalls(file: string): ClientCall[] {
 
 describe.skipIf(!HAS_FRONTEND)('frontend API clients vs server routes', () => {
   const server = serverRoutes();
-  const calls = CLIENT_FILES.flatMap(extractCalls);
+  // describe.skipIf still runs this body, so only read the frontend files when they exist.
+  const calls = HAS_FRONTEND ? CLIENT_FILES.flatMap(extractCalls) : [];
 
   it('discovers a plausible number of routes and calls (guards against a broken extractor)', () => {
     expect(server.size).toBeGreaterThan(80);

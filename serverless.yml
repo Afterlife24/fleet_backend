@@ -1,0 +1,84 @@
+service: fleet-backend-api
+
+frameworkVersion: '3'
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  region: ap-south-1
+  stage: ${opt:stage, 'prod'}
+  timeout: 29
+  memorySize: 512
+  environment:
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    APP_PUBLIC_URL: ${env:APP_PUBLIC_URL, 'https://example.com'}
+    # No database or identity provider is connected yet. These values pass startup validation only;
+    # replace them with real ones (and set DATABASE_CA_FILE if needed) before using any data endpoint.
+    DATABASE_URL: ${env:DATABASE_URL, 'postgres://fleet_app:not-configured@db.not-configured.invalid:5432/fleet'}
+    DATABASE_SSL_MODE: verify-full
+    AUTH_MODE: oidc
+    OIDC_ISSUER: ${env:OIDC_ISSUER, 'https://idp.not-configured.invalid/'}
+    OIDC_AUDIENCE: ${env:OIDC_AUDIENCE, 'fleet-api'}
+    OIDC_JWKS_URL: ${env:OIDC_JWKS_URL, 'https://idp.not-configured.invalid/.well-known/jwks.json'}
+    STORAGE_DRIVER: s3
+    S3_BUCKET: !Ref UploadsBucket
+    S3_KEY_PREFIX: uploads/
+    FILE_SCAN_DRIVER: approved-scanner
+    AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1'
+  iam:
+    role:
+      statements:
+        - Effect: Allow
+          Action:
+            - s3:GetObject
+            - s3:PutObject
+            - s3:DeleteObject
+          Resource: !Sub '${UploadsBucket.Arn}/*'
+        - Effect: Allow
+          Action:
+            - s3:ListBucket
+          Resource: !GetAtt UploadsBucket.Arn
+
+functions:
+  api:
+    handler: dist/lambda.handler
+    events:
+      - httpApi:
+          path: /{proxy+}
+          method: '*'
+      - httpApi:
+          path: /
+          method: '*'
+
+resources:
+  Resources:
+    UploadsBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        PublicAccessBlockConfiguration:
+          BlockPublicAcls: true
+          BlockPublicPolicy: true
+          IgnorePublicAcls: true
+          RestrictPublicBuckets: true
+        BucketEncryption:
+          ServerSideEncryptionConfiguration:
+            - ServerSideEncryptionByDefault:
+                SSEAlgorithm: AES256
+  Outputs:
+    UploadsBucketName:
+      Value: !Ref UploadsBucket
+    ApiDomain:
+      Value: !Sub '${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+
+package:
+  patterns:
+    - '!src/**'
+    - '!scripts/**'
+    - '!migrations/**'
+    - '!.git/**'
+    - '!.env*'
+    - '!.platform/**'
+    - '!build-artifacts/**'
+    - '!dist/**/*.map'
+    - '!*.zip'

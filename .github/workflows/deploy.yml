@@ -1,0 +1,52 @@
+name: Deploy backend to AWS Lambda
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Only one deploy at a time; a newer push waits instead of cancelling a running deploy.
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+permissions:
+  id-token: write # request the GitHub OIDC token for AWS
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  APP_PUBLIC_URL: https://d3k6uopdq3bto4.cloudfront.net
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --legacy-peer-deps
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::915449292096:role/fleet-backend-github-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy with Serverless Framework
+        run: npx --yes serverless@3 deploy --stage prod

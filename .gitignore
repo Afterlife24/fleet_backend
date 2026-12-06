@@ -10,3 +10,4 @@ dist
 storage-local/
 build-artifacts/
 *.zip
+.serverless/

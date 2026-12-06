@@ -24,5 +24,13 @@ next to this one as `../frontend`, and are skipped otherwise.
 
 ## Deploy
 
+Live API: https://d3k6uopdq3bto4.cloudfront.net/api/v1 (AWS Lambda + API Gateway HTTP API, ap-south-1).
+Every push to `main` runs `.github/workflows/deploy.yml`: typecheck, tests, build, `serverless deploy`.
+AWS access uses GitHub OIDC (role `fleet-backend-github-deploy`, defined in `infra/github-deploy-role.yml`).
+The Lambda entry point is `src/lambda.ts`; settings are in `serverless.yml`. The database and OIDC settings there
+are placeholders until a database and identity provider are connected.
+
+### Elastic Beanstalk (alternative)
+
 `npm run package:aws` writes an API-only Elastic Beanstalk ZIP (`dist/`, `Procfile`, `package.json`, `.platform/`).
 Set `FRONTEND_DIR` to a built frontend if the API should also serve it.
