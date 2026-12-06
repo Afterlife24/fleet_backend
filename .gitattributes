@@ -1,0 +1,2 @@
+# Migration checksums are recorded in the database, so line endings must be identical on every machine.
+*.sql text eol=lf
