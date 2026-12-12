@@ -72,6 +72,68 @@ export async function createDraftAgreement(
   return id;
 }
 
+export interface AgreementFleetInput {
+  machineId: string;
+  hireStartDate: string;
+  hireEndDate: string;
+}
+
+/** Fleet and hire dates must be given together (or not at all), and the end date may not be before the start date. */
+export function assertFleetAndDates(input: { machineId?: string; hireStartDate?: string; hireEndDate?: string }): void {
+  const given = [input.machineId, input.hireStartDate, input.hireEndDate].filter((v) => v !== undefined).length;
+  if (given === 0) return;
+  if (given !== 3) {
+    throw new AppError('VALIDATION_ERROR', 'Choose the fleet, the start date and the end date together', {
+      machineId: input.machineId === undefined ? 'required' : 'ok',
+      hireStartDate: input.hireStartDate === undefined ? 'required' : 'ok',
+      hireEndDate: input.hireEndDate === undefined ? 'required' : 'ok',
+    });
+  }
+  if ((input.hireEndDate as string) < (input.hireStartDate as string)) {
+    throw new AppError('VALIDATION_ERROR', 'Hire end date is before the hire start date', { hireEndDate: 'before_start' });
+  }
+}
+
+/**
+ * Fills a blank Draft agreement with a fleet and hire dates (CRM New quotation). The agreement stays a Draft:
+ * the other details are filled later. The equipment text comes from the machine so it always matches the fleet.
+ */
+export async function fillAgreementFleet(
+  tx: TxClient,
+  principal: Principal,
+  agreementId: string,
+  input: AgreementFleetInput,
+  correlationId: string,
+): Promise<void> {
+  const res = await tx.query<{ id: string; branch_id: string; active: boolean; fleet_no: string; serial_no: string; make: string; model: string }>(
+    `SELECT m.id, m.branch_id, m.active, m.fleet_no, m.serial_no, mm.make, mm.model
+       FROM machines m JOIN machine_models mm ON mm.org_id = m.org_id AND mm.id = m.model_id
+      WHERE m.id = $1 AND m.org_id = $2`,
+    [input.machineId, principal.orgId],
+  );
+  const machine = res.rows[0];
+  if (!machine || (!principal.allBranches && machine.branch_id !== principal.branchId)) {
+    throw new AppError('VALIDATION_ERROR', 'Fleet not found', { machineId: 'not_found' });
+  }
+  if (!machine.active) throw new AppError('VALIDATION_ERROR', 'The fleet is archived', { machineId: 'archived' });
+  await tx.query(
+    `UPDATE hire_agreements
+        SET machine_id = $2, equipment_name = $3, equipment_model = $4, serial_number = $5, quantity = 1,
+            hire_start_date = $6, hire_end_date = $7, updated_at = now(), updated_by = $8, row_version = row_version + 1
+      WHERE id = $1`,
+    [agreementId, machine.id, machine.make, machine.model, machine.serial_no, input.hireStartDate, input.hireEndDate, principal.userId],
+  );
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId,
+    action: 'hire_agreement.fleet_set',
+    entityType: 'hire_agreement',
+    entityId: agreementId,
+    correlationId,
+    reason: 'Automatic: fleet and hire dates chosen when the quotation was created',
+    after: { machineId: machine.id, fleetNo: machine.fleet_no, hireStartDate: input.hireStartDate, hireEndDate: input.hireEndDate },
+  });
+}
+
 /** True once the agreement is filled in, sent/received/not Draft, or LPOs, bookings, invoices or documents refer to it. */
 export async function agreementInUse(tx: TxClient, quotationId: string): Promise<boolean> {
   const res = await tx.query(

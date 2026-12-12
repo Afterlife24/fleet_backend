@@ -7,7 +7,7 @@ import { pgError } from '../shared/http.js';
 import { bookingToDto, loadBooking, type BookingDto } from './model.js';
 
 export interface StartHireOptions {
-  source: 'PLANNER' | 'GATE_OUT';
+  source: 'PLANNER' | 'GATE_OUT' | 'DELIVERY_SCAN';
   sourceKey: string;
   occurredAt?: Date;
   correlationId?: string;

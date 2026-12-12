@@ -505,8 +505,8 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
     await api.change(yza, 'POST', `/gate-passes/${pass.id}/approve`, pass.rowVersion, {});
     return api.command(vwx, `/gate-passes/${pass.id}/complete`, {}, [200]);
   };
-  const hireDocs = async (b: Json, m: Json) => {
-    const dn = await api.create(jkl, '/delivery-notes', { bookingId: b.id, driverName: 'KLM' });
+  const hireDocs = async (b: Json, m: Json, q: Json) => {
+    const dn = await api.create(jkl, '/delivery-notes', { quotationId: q.id, driverName: 'KLM' });
     const mqd = await api.create(yza, '/mqd-reports', {
       bookingId: b.id, phase: 'HIRE', hirerName: CUSTOMERS[customers.findIndex((c) => c.id === b.customerId)], formSchemaVersion: 'v1',
       fields: { hourMeter: '120', fuelLevel: 'Full', batteryCondition: 'Good', damages: 'None', fleetNo: m.fleetNo },
@@ -569,7 +569,7 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   const lpo5 = await lpo(q5, ha5, 'LPO-MNO-001', today);
   const b5 = await booking(m[0], q5, ha5, lpo5, addDays(today, 3), addDays(today, 93), '200');
   await job(m[0], b5, q5, drivers[1], vehicles[1], addDays(today, 3), 'D', BRANCHES[0].name, 'MNO villa project, Dubai', 1);
-  await api.create(jkl, '/delivery-notes', { bookingId: b5.id, driverName: 'NOP' });
+  await api.create(jkl, '/delivery-notes', { quotationId: q5.id, driverName: 'NOP' });
   log('S5 allocated booking with scheduled delivery');
 
   // On-hire chain used by S6-S9: quotation -> HA -> LPO -> booking -> delivery job -> Gate OUT (On Hire, auto Won).
@@ -584,7 +584,7 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
     await moveJob(j, ['Loading', 'In Transit']);
     const out = await passThroughGate(machine, b, 'OUT');
     await moveJob(await api.get(jkl, `/transport-jobs/${j.id}`), ['Delivered', 'Returning', 'Completed']);
-    const docs = await hireDocs(out.booking, machine);
+    const docs = await hireDocs(out.booking, machine, q);
     return { q, ha, l, b: out.booking as Json, docs, start };
   };
 
@@ -639,7 +639,7 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
 
 const COUNT_TABLES = [
   'organizations', 'branches', 'roles', 'users', 'organization_apps', 'custom_field_definitions', 'customers',
-  'machine_models', 'machines', 'machine_documents', 'quotations', 'quotation_phase_history', 'hire_agreements',
+  'machine_models', 'machines', 'machine_documents', 'licenses', 'quotations', 'quotation_phase_history', 'hire_agreements',
   'customer_lpos', 'bookings', 'invoices', 'invoice_lines', 'drivers', 'transport_vehicles', 'transport_jobs',
   'delivery_notes', 'collection_notes', 'mqd_reports', 'third_party_service_reports', 'third_party_service_lines',
   'gate_passes', 'gate_movements', 'inspections', 'inspection_results', 'evidence_attachments', 'files', 'documents',

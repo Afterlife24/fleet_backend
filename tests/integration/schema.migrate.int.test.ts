@@ -15,22 +15,22 @@ async function q<T extends pg.QueryResultRow>(sql: string): Promise<T[]> {
 }
 
 describe('schema migration from empty (fleet_test)', () => {
-  it('applies all thirteen migrations and creates exactly the 37 business tables plus schema_migrations', async () => {
+  it('applies all seventeen migrations and creates exactly the 38 business tables plus schema_migrations', async () => {
     await resetPublicSchema();
     const first = await migrateTestDb();
-    expect(first.applied).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011', '0012', '0013']);
+    expect(first.applied).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017']);
 
     const tables = await q<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`,
     );
     const names = tables.map((t) => t.table_name);
-    expect(BUSINESS_TABLES).toHaveLength(37);
+    expect(BUSINESS_TABLES).toHaveLength(38);
     expect(names.filter((n) => n !== 'schema_migrations')).toEqual([...BUSINESS_TABLES].sort());
     expect(names).toContain('schema_migrations');
 
     const ledger = await q<{ version: string; checksum: string }>('SELECT version, checksum FROM schema_migrations ORDER BY version');
-    expect(ledger).toHaveLength(13);
+    expect(ledger).toHaveLength(17);
     for (const row of ledger) expect(row.checksum).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -38,7 +38,7 @@ describe('schema migration from empty (fleet_test)', () => {
     const again = await migrateTestDb();
     expect(again.applied).toEqual([]);
     const ledger = await q('SELECT 1 FROM schema_migrations');
-    expect(ledger).toHaveLength(13);
+    expect(ledger).toHaveLength(17);
   });
 
   it('enables and forces row level security on every business table', async () => {
@@ -46,7 +46,7 @@ describe('schema migration from empty (fleet_test)', () => {
       `SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
         WHERE relnamespace = 'public'::regnamespace AND relkind = 'r' AND relname <> 'schema_migrations'`,
     );
-    expect(rows).toHaveLength(37);
+    expect(rows).toHaveLength(38);
     for (const r of rows) {
       expect(r.relrowsecurity, r.relname).toBe(true);
       expect(r.relforcerowsecurity, r.relname).toBe(true);

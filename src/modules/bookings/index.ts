@@ -286,6 +286,65 @@ async function validateGates(
   }
 }
 
+export interface AllocatedBookingInput {
+  hireAgreementId: string;
+  customerId: string;
+  machineId: string;
+  startDate: string;
+  endDate: string;
+  deliveryAddress: string;
+  contactPhone: string;
+}
+
+/**
+ * Creates the `Allocated` planner booking of a quotation's hire agreement inside the caller's transaction
+ * (used when a delivery note is raised from a quotation that has no booking yet). It applies the same checks
+ * as `POST /bookings`: customer, machine scope and state, agreement, capacity and overlap. The booking uses the
+ * quotation number as its reference. The caller must already have checked that the user may write bookings.
+ */
+export async function createAllocatedBookingForAgreement(
+  tx: TxClient,
+  principal: Principal,
+  input: AllocatedBookingInput,
+  correlationId: string,
+): Promise<string> {
+  assertDateOrder(input.startDate, input.endDate);
+  await requireCustomer(tx, principal, input.customerId);
+  const machine = await lockMachine(tx, principal, input.machineId);
+  assertWritableBranch(principal, 'bookings.write', machine.branch_id);
+  assertMachineBookable(machine);
+  const agreement = await lockAgreement(tx, input.hireAgreementId, input.customerId);
+  await assertAgreementCapacity(tx, agreement, null);
+  const reference = await quotationReference(tx, agreement.quotation_no);
+  let id: string;
+  try {
+    const ins = await tx.query<{ id: string }>(
+      `INSERT INTO bookings (org_id, reference, branch_id, machine_id, customer_id, hire_agreement_id, start_date, end_date,
+          status, delivery_address, contact_phone, daily_rate, total_value, created_by, updated_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Allocated', $9, $10, '0', '0', $11, $11)
+       RETURNING id`,
+      [
+        principal.orgId, reference, machine.branch_id, machine.id, input.customerId, input.hireAgreementId, input.startDate,
+        input.endDate, input.deliveryAddress, input.contactPhone, principal.userId,
+      ],
+    );
+    id = ins.rows[0].id;
+  } catch (err) {
+    mapBookingErrors(err);
+  }
+  const dto = bookingToDto(await loadBooking(tx, principal, id));
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId,
+    action: 'booking.created',
+    entityType: 'booking',
+    entityId: id,
+    correlationId,
+    reason: 'Automatic: created with the delivery note',
+    after: dto,
+  });
+  return id;
+}
+
 /** Planner bookings: read (bookings.read); create, update, cancel, off-hire request (bookings.write); start hire (bookings.start_hire). */
 export function bookingsRouter(): Router {
   const router = Router();
