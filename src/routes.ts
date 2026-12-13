@@ -11,6 +11,7 @@ import { filesRouter, type FilesDeps } from './modules/files/index.js';
 import { healthRouter } from './modules/health/index.js';
 import { hireAgreementsRouter } from './modules/hireAgreements/index.js';
 import { machineDocumentsRouter } from './modules/machineDocuments/index.js';
+import { licensesRouter } from './modules/licenses/index.js';
 import { machinesRouter } from './modules/machines/index.js';
 import { quotationsRouter } from './modules/quotations/index.js';
 import { usersRouter } from './modules/users/index.js';
@@ -53,6 +54,7 @@ export function createApiRouter(deps: RouteDeps): Router {
   router.use(customersRouter());
   router.use(machinesRouter());
   router.use(machineDocumentsRouter());
+  router.use(licensesRouter());
 
   // Quotations and phase history (Requirement 12), hire agreements (13) and customer LPOs (14).
   router.use(quotationsRouter());

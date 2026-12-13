@@ -14,7 +14,9 @@ import {
 } from '../shared/http.js';
 import { getIdempotency, idempotencyMiddleware, runIdempotent } from '../shared/idempotency.js';
 import { allocateNumber } from '../shared/numberAllocator.js';
-import { agreementInUse, createDraftAgreement, deleteAgreementsForLost, refreshAgreementCustomer } from '../hireAgreements/draft.js';
+import {
+  agreementInUse, assertFleetAndDates, createDraftAgreement, deleteAgreementsForLost, fillAgreementFleet, refreshAgreementCustomer,
+} from '../hireAgreements/draft.js';
 import { parsePagination, parseSort } from '../shared/pagination.js';
 import { parseIfMatch, versionedUpdate } from '../shared/rowVersion.js';
 import { checkTransition, PHASES, type Phase } from './transitions.js';
@@ -206,6 +208,10 @@ const createSchema = z
     referredBy: fields.referredBy.optional(),
     tags: fields.tags.optional(),
     customAttributes: fields.customAttributes.optional(),
+    // Fleet and hire dates (CRM New quotation): all three together, or none. They fill the quotation's hire agreement.
+    machineId: z.uuid().optional(),
+    hireStartDate: isoDate.optional(),
+    hireEndDate: isoDate.optional(),
   })
   .strict();
 
@@ -416,6 +422,7 @@ export function quotationsRouter(): Router {
   router.post('/quotations', requireAction('quotations.write'), idempotencyMiddleware({ required: true }), async (req, res) => {
     const principal = principalWith(req, 'quotations.write');
     const input = createSchema.parse(req.body ?? {});
+    assertFleetAndDates(input);
     const ctx = getIdempotency(res);
     const result = await withTransaction(principal.orgId, (tx) =>
       runIdempotent(tx, principal.orgId, 'quotations.create', ctx, async () => {
@@ -448,7 +455,12 @@ export function quotationsRouter(): Router {
         );
         const dto = quotationToDto(ins.rows[0]);
         // The quotation's own hire agreement: a blank Draft with the quotation number, filled in later.
-        await createDraftAgreement(tx, principal, ins.rows[0], req.correlationId);
+        const agreementId = await createDraftAgreement(tx, principal, ins.rows[0], req.correlationId);
+        if (input.machineId && input.hireStartDate && input.hireEndDate) {
+          await fillAgreementFleet(tx, principal, agreementId, {
+            machineId: input.machineId, hireStartDate: input.hireStartDate, hireEndDate: input.hireEndDate,
+          }, req.correlationId);
+        }
         await tx.query(
           `INSERT INTO quotation_phase_history (org_id, quotation_id, from_phase, to_phase, actor_user_id, source, source_key, created_by)
            VALUES ($1, $2, NULL, 'AWAITING', $3, 'MANUAL', $4, $3)`,

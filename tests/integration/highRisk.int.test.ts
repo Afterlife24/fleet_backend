@@ -55,16 +55,16 @@ const line = (extra: object = {}) => ({
 describe('1. Delivery notes, HIRE/COLLECTION MQD, HIRE TPS', () => {
   it('DN: one per booking (409 DUPLICATE), parallel creates give one row, stale If-Match is 409, update works', async () => {
     const c = await rentalChain(h, admin);
-    const first = await h.create(admin, '/delivery-notes', { bookingId: c.booking.id, driverName: 'Drv' });
+    const first = await h.create(admin, '/delivery-notes', { quotationId: c.quotation.id, driverName: 'Drv' });
     expect(first.status, JSON.stringify(first.body)).toBe(201);
     expect(first.body.number).toEqual(expect.any(String));
     expect(first.body.deliveryAddress).toBeTruthy();
-    const second = await h.create(admin, '/delivery-notes', { bookingId: c.booking.id });
+    const second = await h.create(admin, '/delivery-notes', { quotationId: c.quotation.id });
     expect(second.status).toBe(409);
     expect(second.body.code).toBe('DUPLICATE');
 
     const c2 = await rentalChain(h, admin);
-    const race = await Promise.all([1, 2, 3].map(() => h.create(admin, '/delivery-notes', { bookingId: c2.booking.id })));
+    const race = await Promise.all([1, 2, 3].map(() => h.create(admin, '/delivery-notes', { quotationId: c2.quotation.id })));
     no5xx('dn race', ...race);
     expect(race.map((r) => r.status).sort()).toEqual([201, 409, 409]);
     expect(await h.sql(admin, 'SELECT 1 FROM delivery_notes WHERE booking_id = $1', [c2.booking.id])).toHaveLength(1);
@@ -83,7 +83,7 @@ describe('1. Delivery notes, HIRE/COLLECTION MQD, HIRE TPS', () => {
 
   it('DN: a document can be generated for it and replays unchanged', async () => {
     const c = await rentalChain(h, admin);
-    const dn = await h.create(admin, '/delivery-notes', { bookingId: c.booking.id });
+    const dn = await h.create(admin, '/delivery-notes', { quotationId: c.quotation.id });
     expect(dn.status).toBe(201);
     const up = await h.upload(admin, pdfBytes('dn'));
     expect(up.status).toBe(201);
@@ -390,7 +390,7 @@ describe('4. Authorization edges', () => {
         documentType: 'INVOICE', ownerId: invoice.id, templateVersion: 't', snapshotSchemaVersion: 's', dataSnapshot: { n: invoice.invoiceNo }, fileId: invFile,
       });
       expect(invDoc.status, JSON.stringify(invDoc.body)).toBe(201);
-      const dn = await h.create(admin, '/delivery-notes', { bookingId: c.booking.id });
+      const dn = await h.create(admin, '/delivery-notes', { quotationId: c.quotation.id });
       const dnFile = (await h.upload(admin, pdfBytes(`dn-${randomUUID()}`))).body.id as string;
       const dnDoc = await h.create(admin, '/documents/generate', {
         documentType: 'DN', ownerId: dn.body.id, templateVersion: 't', snapshotSchemaVersion: 's', dataSnapshot: { n: dn.body.number }, fileId: dnFile,
@@ -538,7 +538,7 @@ describe('5. Data edges', () => {
       equipment: { quantity: '1', unitRate: '1', amount: '1' }, periodChargeConfirmed: true, notes: long,
     })).status);
     const d = await rentalChain(h, admin);
-    check('POST /delivery-notes notes', (await h.create(admin, '/delivery-notes', { bookingId: d.booking.id, notes: long })).status);
+    check('POST /delivery-notes notes', (await h.create(admin, '/delivery-notes', { quotationId: d.quotation.id, notes: long })).status);
     check('POST /mqd-reports notes', (await h.create(admin, '/mqd-reports', mqdBody(d.booking.id, { notes: long }))).status);
     check('POST /service-reports notes', (await h.create(admin, '/service-reports', { bookingId: d.booking.id, phase: 'HIRE', notes: long })).status);
     const e = await rentalChain(h, admin);

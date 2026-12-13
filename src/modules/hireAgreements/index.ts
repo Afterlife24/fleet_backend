@@ -56,6 +56,7 @@ interface AgreementRow {
   equipment_name: string | null;
   equipment_model: string | null;
   serial_number: string | null;
+  machine_id: string | null;
   quantity: number;
   capacity: string;
   working_height: string;
@@ -92,6 +93,8 @@ export interface HireAgreementDto {
   equipmentName: string | null;
   equipmentModel: string | null;
   serialNumber: string | null;
+  /** The fleet (machine) the agreement is for, when it was chosen from the fleet list. */
+  machineId: string | null;
   quantity: number;
   capacity: string;
   workingHeight: string;
@@ -119,7 +122,7 @@ export interface HireAgreementDto {
 
 const day = (c: string) => `to_char(h.${c}, 'YYYY-MM-DD') AS ${c}`;
 const COLUMNS = `h.id, h.quotation_id, h.customer_id, h.agreement_no, ${day('agreement_date')}, h.status, h.issuer_snapshot,
-  h.customer_snapshot, h.equipment_name, h.equipment_model, h.serial_number, h.quantity, h.capacity, h.working_height,
+  h.customer_snapshot, h.equipment_name, h.equipment_model, h.serial_number, h.machine_id, h.quantity, h.capacity, h.working_height,
   h.delivery_location, ${day('hire_start_date')}, ${day('hire_end_date')}, h.hire_duration, h.monthly_rental,
   h.transportation_charges, h.subtotal, h.vat_amount, h.total_amount, h.payment_terms, h.payment_term_days,
   h.security_deposit, h.payment_method, h.sent_at, h.received_at, q.crm_ha_reference, h.created_at, h.updated_at, h.row_version`;
@@ -138,6 +141,7 @@ export function agreementToDto(r: AgreementRow): HireAgreementDto {
     equipmentName: r.equipment_name,
     equipmentModel: r.equipment_model,
     serialNumber: r.serial_number,
+    machineId: r.machine_id,
     quantity: r.quantity,
     capacity: r.capacity,
     workingHeight: r.working_height,
@@ -171,6 +175,7 @@ const fields = {
   equipmentName: text(200),
   equipmentModel: text(200),
   serialNumber: text(200),
+  machineId: z.union([z.uuid(), z.null()]),
   quantity: z.number().int().min(1).max(100_000),
   capacity: blankOk(100),
   workingHeight: blankOk(100),
@@ -207,6 +212,7 @@ const createSchema = z
     equipmentName: fields.equipmentName,
     equipmentModel: fields.equipmentModel,
     serialNumber: fields.serialNumber,
+    machineId: fields.machineId.optional(),
     quantity: fields.quantity.optional(),
     capacity: fields.capacity.optional(),
     workingHeight: fields.workingHeight.optional(),
@@ -251,6 +257,7 @@ const COLUMN_BY_FIELD: Record<string, string> = {
   equipmentName: 'equipment_name',
   equipmentModel: 'equipment_model',
   serialNumber: 'serial_number',
+  machineId: 'machine_id',
   quantity: 'quantity',
   capacity: 'capacity',
   workingHeight: 'working_height',
@@ -268,6 +275,15 @@ const COLUMN_BY_FIELD: Record<string, string> = {
 
 const IGNORED_KEYS = new Set(Object.keys(IGNORED));
 
+/** A fleet chosen for the agreement must exist in the company and the user's branch scope, and not be archived. */
+async function assertFleet(tx: TxClient, principal: Principal, machineId: string): Promise<void> {
+  const res = await tx.query<{ branch_id: string; active: boolean }>('SELECT branch_id, active FROM machines WHERE id = $1', [machineId]);
+  const m = res.rows[0];
+  if (!m || (!principal.allBranches && m.branch_id !== principal.branchId)) {
+    throw new AppError('VALIDATION_ERROR', 'Fleet not found', { machineId: 'not_found' });
+  }
+  if (!m.active) throw new AppError('VALIDATION_ERROR', 'The fleet is archived', { machineId: 'archived' });
+}
 function assertDateOrder(start: string, end: string): void {
   if (isCalendarDate(start) && isCalendarDate(end) && end < start) {
     throw new AppError('VALIDATION_ERROR', 'Hire end date is before the hire start date', { hireEndDate: 'before_start' });
@@ -382,6 +398,7 @@ export function hireAgreementsRouter(): Router {
           }
           assertDateOrder(input.hireStartDate, input.hireEndDate);
 
+          if (input.machineId) await assertFleet(tx, principal, input.machineId);
           const snap = await agreementSnapshots(tx, principal.orgId, input.customerId);
           const monthly = input.monthlyRental;
           const transport = input.transportationCharges ?? '0';
@@ -421,6 +438,9 @@ export function hireAgreementsRouter(): Router {
           if (!ins.rows[0]) {
             throw new AppError('VALIDATION_ERROR', 'Customer does not match the quotation', { customerId: 'quotation_mismatch' });
           }
+          if (input.machineId !== undefined) {
+            await tx.query('UPDATE hire_agreements SET machine_id = $2 WHERE id = $1', [ins.rows[0].id, input.machineId]);
+          }
           const dto = agreementToDto(await loadAgreement(tx, principal, ins.rows[0].id, false));
           await recordAudit(tx, principal.orgId, {
             actorUserId: principal.userId,
@@ -457,6 +477,7 @@ export function hireAgreementsRouter(): Router {
           throw new AppError('STALE_VERSION', 'The record was changed by someone else; reload and retry');
         }
         const patchRecord = patch as Record<string, unknown>;
+        if (patch.machineId) await assertFleet(tx, principal, patch.machineId);
         const start = patch.hireStartDate ?? before.hireStartDate;
         const end = patch.hireEndDate ?? before.hireEndDate;
         if (start && end) assertDateOrder(start, end);

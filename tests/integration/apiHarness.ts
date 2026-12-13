@@ -13,7 +13,7 @@ import { createAuthRuntime } from '../../src/auth/index.js';
 import { setTransactionPool } from '../../src/db/tx.js';
 import { createLogger } from '../../src/logger.js';
 import { LocalStorageAdapter } from '../../src/storage/localStorageAdapter.js';
-import { DevelopmentStubVerifier } from '../../src/storage/verificationAdapter.js';
+import { DevelopmentStubVerifier, UnconfiguredScanner } from '../../src/storage/verificationAdapter.js';
 import { appUrl, inTenant, migrateTestDb, migratorUrl, seedOrg, type SeededOrg } from './testDb.js';
 
 const ISSUER = 'https://idp.test.example/';
@@ -41,8 +41,9 @@ export interface Harness {
   create(a: Actor, path: string, body: object, key?: string): request.Test;
   change(a: Actor, method: 'patch' | 'put' | 'delete' | 'post', path: string, version: number, body?: object): request.Test;
   /** Uploads a file through the files API (only when the harness was created with the files option). */
-  upload(a: Actor, body: Buffer, filename?: string, type?: string): request.Test;
-  /** Downloads file content through the files API. Resolves to the raw bytes in es.body. */
+  upload(a: Actor, body: Buffer, filename?: string, type?: string, source?: string): request.Test;
+  /** Downloads file content through the files API. Resolves to the raw bytes in 
+es.body. */
   download(a: Actor, fileId: string): request.Test;
   close(): Promise<void>;
 }
@@ -54,7 +55,8 @@ export interface AuditRow {
   reason: string | null;
 }
 
-export async function createHarness(opts: { files?: boolean } = {}): Promise<Harness> {
+/** With `unconfiguredScanner`, files stay Pending like on AWS today (the approved-scanner placeholder). */
+export async function createHarness(opts: { files?: boolean; unconfiguredScanner?: boolean } = {}): Promise<Harness> {
   const storageRoot = opts.files ? mkdtempSync(path.join(tmpdir(), 'fleet-int-harness-')) : undefined;
   await migrateTestDb();
   const pool = new pg.Pool({ connectionString: appUrl(), max: 5 });
@@ -72,7 +74,7 @@ export async function createHarness(opts: { files?: boolean } = {}): Promise<Har
     { oidcKeyResolver: jwks },
   );
   const app = createApp({ logger: createLogger({ level: 'silent' }), dbProbe: async () => {}, jsonBodyBytes: 100_000, auth,
-    ...(storageRoot ? { files: { storage: new LocalStorageAdapter({ root: storageRoot }), verifier: new DevelopmentStubVerifier(), maxUploadBytes: 4096, environment: 'test' } } : {}),
+    ...(storageRoot ? { files: { storage: new LocalStorageAdapter({ root: storageRoot }), verifier: opts.unconfiguredScanner ? new UnconfiguredScanner() : new DevelopmentStubVerifier(), maxUploadBytes: 4096, environment: 'test' } } : {}),
   });
 
   const sql = async <T = unknown>(org: SeededOrg, text: string, params: unknown[] = []): Promise<T[]> =>
@@ -138,9 +140,9 @@ export async function createHarness(opts: { files?: boolean } = {}): Promise<Har
       const r = call(a, method, path).set('If-Match', String(version));
       return body ? r.send(body) : r;
     },
-    upload: (a, body, filename = 'doc.pdf', type = 'application/pdf') =>
+    upload: (a, body, filename = 'doc.pdf', type = 'application/pdf', source) =>
       request(app)
-        .post(`/api/v1/files?filename=${encodeURIComponent(filename)}`)
+        .post(`/api/v1/files?filename=${encodeURIComponent(filename)}${source ? `&source=${encodeURIComponent(source)}` : ''}`)
         .set('Authorization', `Bearer ${a.token}`)
         .set('Content-Type', type)
         .send(body),
