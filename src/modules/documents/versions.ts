@@ -37,23 +37,14 @@ export function snapshotHash(snapshot: unknown): string {
  * The file must exist in the Principal's company (404 otherwise), be stored, verified and scanned Clean, and have
  * one of the allowed detected types; anything else is FILE_INVALID and nothing has been written yet.
  */
-export async function loadAttachableFile(
-  tx: TxClient,
-  fileId: string,
-  mimes: readonly string[],
-  opts: { allowSkippedScan?: boolean } = {},
-): Promise<{ id: string }> {
-  const res = await tx.query<{ id: string; storage_state: string; scan_status: string; scan_skipped: boolean; detected_mime: string | null }>(
-    'SELECT id, storage_state, scan_status, scan_skipped, detected_mime FROM files WHERE id = $1',
+export async function loadAttachableFile(tx: TxClient, fileId: string, mimes: readonly string[]): Promise<{ id: string }> {
+  const res = await tx.query<{ id: string; storage_state: string; scan_status: string; detected_mime: string | null }>(
+    'SELECT id, storage_state, scan_status, detected_mime FROM files WHERE id = $1',
     [fileId],
   );
   const row = res.rows[0];
   if (!row) throw new AppError('NOT_FOUND', 'File not found');
   if (!isAvailable(row)) throw new AppError('FILE_INVALID', 'File is not verified and cannot be attached', { fileId: 'not_clean' });
-  // A file stored without a scan (app-generated PDF) may only be the generated PDF of a document.
-  if (row.scan_skipped && !opts.allowSkippedScan) {
-    throw new AppError('FILE_INVALID', 'File was not scanned and cannot be attached here', { fileId: 'scan_skipped' });
-  }
   if (!row.detected_mime || !mimes.includes(row.detected_mime)) {
     throw new AppError('FILE_INVALID', 'File type is not allowed here', { fileId: 'type' });
   }
@@ -433,7 +424,7 @@ export function versionsRouter(): Router {
 
         const retryFailed = latest && latest.generation_status === 'Failed' && same(latest) ? latest : undefined;
         if (input.fileId) {
-          await loadAttachableFile(tx, input.fileId, PDF, { allowSkippedScan: true });
+          await loadAttachableFile(tx, input.fileId, PDF);
           let versionId: string;
           if (retryFailed) {
             versionId = retryFailed.id;

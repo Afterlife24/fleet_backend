@@ -15,10 +15,6 @@ import type { VerificationAdapter, VerificationResult } from '../../storage/veri
 import { recordAudit } from '../shared/audit.js';
 import { OWNER_COLUMN, OWNER_KINDS, resolveOwner, type OwnerKind } from '../documents/owners.js';
 
-/** Query value of POST /files?source= for a PDF built by the app itself. */
-const APP_GENERATED = 'app-generated';
-/** An app-generated PDF is a few hundred KB; anything larger is not one and goes through the scanner. */
-const APP_PDF_MAX_BYTES = 2 * 1024 * 1024;
 export interface FilesDeps {
   storage: FileStorage;
   verifier: VerificationAdapter;
@@ -38,12 +34,11 @@ interface FileRow {
   sha256: string | null;
   storage_state: string;
   scan_status: string;
-  scan_skipped: boolean;
   created_at: Date;
 }
 
 const COLUMNS =
-  'id, object_key, original_name, declared_mime, detected_mime, expected_size, byte_size, sha256, storage_state, scan_status, scan_skipped, created_at';
+  'id, object_key, original_name, declared_mime, detected_mime, expected_size, byte_size, sha256, storage_state, scan_status, created_at';
 
 function toDto(r: FileRow) {
   return {
@@ -56,7 +51,6 @@ function toDto(r: FileRow) {
     sha256: r.sha256,
     storageState: r.storage_state,
     scanStatus: r.scan_status,
-    scanSkipped: r.scan_skipped,
     createdAt: r.created_at.toISOString(),
   };
 }
@@ -81,8 +75,6 @@ export async function assertAttachable(tx: TxClient, fileId: string): Promise<vo
   if (!isAvailable(row)) {
     throw new AppError('FILE_INVALID', 'File is not verified and cannot be attached', { file: 'not_clean' });
   }
-  // A file stored without a scan (app-generated PDF) is only valid as the generated PDF of a document.
-  if (row.scan_skipped) throw new AppError('FILE_INVALID', 'File was not scanned and cannot be attached here', { file: 'scan_skipped' });
 }
 
 async function loadFile(orgId: string, id: string): Promise<FileRow> {
@@ -209,7 +201,7 @@ function safeDisposition(name: string): string {
  * scanner whether the verdict is in and record it. Safe to repeat and to run concurrently: only a Pending file is updated.
  */
 async function settlePending(deps: FilesDeps, principal: Principal, row: FileRow, correlationId: string): Promise<FileRow> {
-  if (row.scan_status !== 'Pending' || row.storage_state !== 'Verified' || row.scan_skipped || !deps.verifier.resolve) return row;
+  if (row.scan_status !== 'Pending' || row.storage_state !== 'Verified' || !deps.verifier.resolve) return row;
   const verdict = await deps.verifier.resolve({ key: row.object_key });
   if (!verdict || verdict.status === 'Pending') return row;
   const updated = await withTransaction(principal.orgId, async (tx) => {
@@ -267,15 +259,7 @@ async function upload(deps: FilesDeps, req: Request, res: Response): Promise<voi
     throw new AppError('VALIDATION_ERROR', 'filename is required', { filename: 'required' });
   }
   assertSafeFilename(originalName);
-  // `source=app-generated`: a PDF built by the app in the browser. It is stored without a malware scan (see APP_PDF_MAX_BYTES).
-  const source = typeof req.query.source === 'string' ? req.query.source : undefined;
-  if (req.query.source !== undefined && source !== APP_GENERATED) {
-    throw new AppError('VALIDATION_ERROR', 'Unknown upload source', { source: 'invalid' });
-  }
-  if (source === APP_GENERATED) {
-    if (declared !== 'application/pdf') throw new AppError('FILE_INVALID', 'Only a PDF can be uploaded as app-generated', { source: 'pdf_only' });
-    if (expected > APP_PDF_MAX_BYTES) throw new AppError('FILE_INVALID', 'App-generated PDF is too large', { file: 'size' });
-  }
+
 
   // Object key: server generated from the Principal's organization, never from client input.
   const fileId = randomUUID();
@@ -309,25 +293,21 @@ async function upload(deps: FilesDeps, req: Request, res: Response): Promise<voi
     throw err;
   }
 
+  // Every upload is scanned. Nothing a client sends can skip it.
   let verdict: VerificationResult;
-  const scanSkipped = source === APP_GENERATED;
-  if (scanSkipped) {
-    verdict = { status: 'Clean', auditMarker: 'app-generated: malware scan skipped for a PDF built by the app' };
-  } else {
-    try {
-      verdict = await deps.verifier.scan({ fileId, key, bytes: stored.bytes, sha256: stored.sha256, mime: declared });
-    } catch {
-      verdict = { status: 'Failed' as const, auditMarker: `${deps.verifier.name}: scan error` };
-    }
+  try {
+    verdict = await deps.verifier.scan({ fileId, key, bytes: stored.bytes, sha256: stored.sha256, mime: declared });
+  } catch {
+    verdict = { status: 'Failed' as const, auditMarker: `${deps.verifier.name}: scan error` };
   }
 
   const row = await withTransaction(orgId, async (tx) => {
     const updated = await tx.query<FileRow>(
       `UPDATE files SET storage_state = 'Verified', byte_size = $2, sha256 = $3, detected_mime = $4,
               verified_at = now(), uploaded_at = now(), scan_status = $5, updated_at = now(), updated_by = $6,
-              scan_skipped = $7, row_version = row_version + 1
+              row_version = row_version + 1
         WHERE id = $1 RETURNING ${COLUMNS}`,
-      [fileId, stored.bytes, stored.sha256, declared as DeclaredType, verdict.status, principal.userId, scanSkipped],
+      [fileId, stored.bytes, stored.sha256, declared as DeclaredType, verdict.status, principal.userId],
     );
     await recordAudit(tx, orgId, {
       actorUserId: principal.userId,
@@ -344,7 +324,7 @@ async function upload(deps: FilesDeps, req: Request, res: Response): Promise<voi
       entityId: fileId,
       correlationId: req.correlationId,
       reason: verdict.auditMarker,
-      after: { verifier: scanSkipped ? 'none (app-generated)' : deps.verifier.name, scanStatus: verdict.status, scanSkipped },
+      after: { verifier: deps.verifier.name, scanStatus: verdict.status },
     });
     return updated.rows[0];
   });
