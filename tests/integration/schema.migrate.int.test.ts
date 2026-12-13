@@ -15,10 +15,10 @@ async function q<T extends pg.QueryResultRow>(sql: string): Promise<T[]> {
 }
 
 describe('schema migration from empty (fleet_test)', () => {
-  it('applies all eighteen migrations and creates exactly the 38 business tables plus schema_migrations', async () => {
+  it('applies all nineteen migrations and creates exactly the 38 business tables plus schema_migrations', async () => {
     await resetPublicSchema();
     const first = await migrateTestDb();
-    expect(first.applied).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018']);
+    expect(first.applied).toEqual(['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008', '0009', '0010', '0011', '0012', '0013', '0014', '0015', '0016', '0017', '0018', '0019']);
 
     const tables = await q<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
@@ -30,7 +30,7 @@ describe('schema migration from empty (fleet_test)', () => {
     expect(names).toContain('schema_migrations');
 
     const ledger = await q<{ version: string; checksum: string }>('SELECT version, checksum FROM schema_migrations ORDER BY version');
-    expect(ledger).toHaveLength(18);
+    expect(ledger).toHaveLength(19);
     for (const row of ledger) expect(row.checksum).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -38,7 +38,7 @@ describe('schema migration from empty (fleet_test)', () => {
     const again = await migrateTestDb();
     expect(again.applied).toEqual([]);
     const ledger = await q('SELECT 1 FROM schema_migrations');
-    expect(ledger).toHaveLength(18);
+    expect(ledger).toHaveLength(19);
   });
 
   it('enables and forces row level security on every business table', async () => {
