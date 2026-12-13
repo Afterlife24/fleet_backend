@@ -80,7 +80,30 @@ Resources:
                   - iam:PutRolePolicy
                   - iam:GetRolePolicy
                   - iam:DeleteRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:UpdateAssumeRolePolicy
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/fleet-backend-api-*'
+              # Virus scanning of uploads (stack fleet-backend-api-malware-prod, template infra/malware-protection.yml).
+              - Sid: GuardDutyMalwareProtectionPlan
+                Effect: Allow
+                Action:
+                  - guardduty:CreateMalwareProtectionPlan
+                  - guardduty:GetMalwareProtectionPlan
+                  - guardduty:UpdateMalwareProtectionPlan
+                  - guardduty:DeleteMalwareProtectionPlan
+                  - guardduty:ListMalwareProtectionPlans
+                  - guardduty:TagResource
+                  - guardduty:UntagResource
+                Resource: '*'
+              - Sid: GuardDutyServiceLinkedRole
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: '*'
+                Condition:
+                  StringLike:
+                    iam:AWSServiceName:
+                      - malware-protection.guardduty.amazonaws.com
+                      - guardduty.amazonaws.com
               - Sid: LogGroups
                 Effect: Allow
                 Action:

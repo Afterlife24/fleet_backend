@@ -19,7 +19,9 @@ import { createFileStorage } from '../../src/storage/index.js';
 import { generateKey } from '../../src/storage/fileStorage.js';
 import { LocalStorageAdapter } from '../../src/storage/localStorageAdapter.js';
 import { S3StorageAdapter } from '../../src/storage/s3StorageAdapter.js';
-import { DevelopmentStubVerifier, UnconfiguredScanner } from '../../src/storage/verificationAdapter.js';
+import {
+  DevelopmentStubVerifier, UnconfiguredScanner, type VerificationAdapter, type VerificationResult,
+} from '../../src/storage/verificationAdapter.js';
 import { appUrl, inTenant, migrateTestDb, migratorUrl, seedOrg, type SeededOrg } from './testDb.js';
 
 const ISSUER = 'https://idp.test.example/';
@@ -145,7 +147,7 @@ describe('files API (fleet_test, runtime role)', () => {
   const root = tmpRoot();
   const storage = new LocalStorageAdapter({ root });
 
-  const appWith = (verifier: DevelopmentStubVerifier | UnconfiguredScanner) =>
+  const appWith = (verifier: VerificationAdapter) =>
     createApp({
       logger,
       dbProbe: async () => {},
@@ -302,5 +304,67 @@ describe('files API (fleet_test, runtime role)', () => {
     const meta = await request(app).get(`/api/v1/files/${res.body.id}`).set('Authorization', `Bearer ${token}`);
     expect(meta.status).toBe(200);
     expect(meta.body.scanStatus).toBe('Pending');
+  });
+
+  // A scanner that answers after the upload (GuardDuty): the verdict is set later by the test.
+  class LateScanner implements VerificationAdapter {
+    readonly name = 'late-scanner';
+    verdict: VerificationResult | undefined;
+    async scan(): Promise<VerificationResult> {
+      return { status: 'Pending', auditMarker: 'late-scanner: waiting' };
+    }
+    async resolve(): Promise<VerificationResult | undefined> {
+      return this.verdict;
+    }
+  }
+  const getMeta = (app: ReturnType<typeof appWith>, token: string, id: string) =>
+    request(app).get(`/api/v1/files/${id}`).set('Authorization', `Bearer ${token}`);
+
+  it('late scanner: stays Pending until the verdict exists, then becomes Clean, downloadable and attachable', async () => {
+    const org = await seedUser('files-late-clean', 'managing-director');
+    const token = await tokenFor(org.authSubject);
+    const scanner = new LateScanner();
+    const app = appWith(scanner);
+
+    const created = await upload(app, token, PDF);
+    expect(created.status).toBe(201);
+    expect(created.body.scanStatus).toBe('Pending');
+
+    // No verdict yet: still Pending, still blocked.
+    expect((await getMeta(app, token, created.body.id)).body.scanStatus).toBe('Pending');
+    expect((await request(app).get(`/api/v1/files/${created.body.id}/content`).set('Authorization', `Bearer ${token}`)).status).toBe(403);
+    await expect(withTransaction(org.orgId, (tx) => assertAttachable(tx, created.body.id))).rejects.toMatchObject({ code: 'FILE_INVALID' });
+
+    // The scan finishes: the next read records it.
+    scanner.verdict = { status: 'Clean', auditMarker: 'late-scanner: no threats' };
+    const settled = await getMeta(app, token, created.body.id);
+    expect(settled.body.scanStatus).toBe('Clean');
+    await withTransaction(org.orgId, (tx) => assertAttachable(tx, created.body.id));
+    const download = await request(app).get(`/api/v1/files/${created.body.id}/content`).set('Authorization', `Bearer ${token}`);
+    expect(download.status).toBe(200);
+
+    // Reading again changes nothing and the verdict is audited once.
+    await getMeta(app, token, created.body.id);
+    const audits = await inTenant(migratorUrl(), org.orgId, async (c) =>
+      (await c.query("SELECT reason FROM audit_events WHERE entity_id = $1 AND action = 'file.scanned' ORDER BY created_at", [created.body.id])).rows,
+    );
+    expect(audits.map((a: { reason: string }) => a.reason)).toEqual(['late-scanner: waiting', 'late-scanner: no threats']);
+  });
+
+  it('late scanner: a file with malware becomes Rejected and stays blocked', async () => {
+    const org = await seedUser('files-late-bad', 'managing-director');
+    const token = await tokenFor(org.authSubject);
+    const scanner = new LateScanner();
+    const app = appWith(scanner);
+    const created = await upload(app, token, PDF);
+    scanner.verdict = { status: 'Rejected', auditMarker: 'late-scanner: malware found' };
+
+    expect((await getMeta(app, token, created.body.id)).body.scanStatus).toBe('Rejected');
+    expect((await request(app).get(`/api/v1/files/${created.body.id}/content`).set('Authorization', `Bearer ${token}`)).status).toBe(403);
+    await expect(withTransaction(org.orgId, (tx) => assertAttachable(tx, created.body.id))).rejects.toMatchObject({ code: 'FILE_INVALID' });
+
+    // A later "Clean" answer can never revive a rejected file.
+    scanner.verdict = { status: 'Clean', auditMarker: 'late-scanner: changed its mind' };
+    expect((await getMeta(app, token, created.body.id)).body.scanStatus).toBe('Rejected');
   });
 });

@@ -204,6 +204,38 @@ function safeDisposition(name: string): string {
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name.slice(0, 120))}`;
 }
 
+/**
+ * A scanner that finishes after the upload (GuardDuty) leaves the file Pending. When someone reads the file, ask the
+ * scanner whether the verdict is in and record it. Safe to repeat and to run concurrently: only a Pending file is updated.
+ */
+async function settlePending(deps: FilesDeps, principal: Principal, row: FileRow, correlationId: string): Promise<FileRow> {
+  if (row.scan_status !== 'Pending' || row.storage_state !== 'Verified' || row.scan_skipped || !deps.verifier.resolve) return row;
+  const verdict = await deps.verifier.resolve({ key: row.object_key });
+  if (!verdict || verdict.status === 'Pending') return row;
+  const updated = await withTransaction(principal.orgId, async (tx) => {
+    const res = await tx.query<FileRow>(
+      `UPDATE files SET scan_status = $2, updated_at = now(), updated_by = $3, row_version = row_version + 1
+        WHERE id = $1 AND scan_status = 'Pending' RETURNING ${COLUMNS}`,
+      [row.id, verdict.status, principal.userId],
+    );
+    if (res.rows[0]) {
+      await recordAudit(tx, principal.orgId, {
+        actorUserId: principal.userId,
+        action: 'file.scanned',
+        entityType: 'file',
+        entityId: row.id,
+        correlationId,
+        reason: verdict.auditMarker,
+        before: { scanStatus: 'Pending' },
+        after: { verifier: deps.verifier.name, scanStatus: verdict.status },
+      });
+    }
+    return res.rows[0];
+  });
+  // Another request settled it first: read the current state.
+  return updated ?? loadFile(principal.orgId, row.id);
+}
+
 async function markFailed(orgId: string, id: string, userId: string): Promise<void> {
   await withTransaction(orgId, async (tx) => {
     await tx.query(
@@ -329,16 +361,18 @@ export function filesRouter(deps: FilesDeps): Router {
   router.get('/files/:id', async (req, res) => {
     const principal = requirePrincipal(req);
     requireAction(principal, 'files.read');
-    const row = await loadFile(principal.orgId, parseId(req));
-    await assertCanDownload(principal, row.id);
+    const loaded = await loadFile(principal.orgId, parseId(req));
+    await assertCanDownload(principal, loaded.id);
+    const row = await settlePending(deps, principal, loaded, req.correlationId);
     res.json(toDto(row));
   });
 
   router.get('/files/:id/content', async (req, res) => {
     const principal = requirePrincipal(req);
     requireAction(principal, 'files.read');
-    const row = await loadFile(principal.orgId, parseId(req));
-    await assertCanDownload(principal, row.id);
+    const loaded = await loadFile(principal.orgId, parseId(req));
+    await assertCanDownload(principal, loaded.id);
+    const row = await settlePending(deps, principal, loaded, req.correlationId);
     if (!isAvailable(row)) {
       throw new AppError('FORBIDDEN', 'File is not available for download', { file: 'not_clean' });
     }

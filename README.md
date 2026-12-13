@@ -36,6 +36,14 @@ AWS account `796197769743`, region `ap-south-1`. Infrastructure stacks (CloudFor
 | `fleet-data-prod` | `database.yml` | RDS PostgreSQL 16 (`db.t4g.micro`), passwords in Secrets Manager (`fleet/prod/db-*`) |
 | `fleet-auth-prod` | `cognito.yml` | Cognito user pool and web client (the API's OIDC issuer) |
 | `fleet-backend-api-prod` | `serverless.yml` | Lambda, HTTP API, uploads bucket |
+| `fleet-backend-api-malware-prod` | `malware-protection.yml` | GuardDuty virus scan of every upload (created by the deploy pipeline) |
+
+**Virus scanning.** Every uploaded file is scanned by Amazon GuardDuty Malware Protection for S3, which tags the object
+`GuardDutyMalwareScanStatus`. The upload returns at once with the file `Pending`; the next `GET /files/:id` after the tag
+exists records the verdict (`Clean`, or `Rejected` when malware is found; a file that could not be scanned is `Failed`).
+Only `Clean` files can be attached or downloaded. Measured on a test bucket in `ap-south-1`: files up to 10 MB were
+scanned in 1 to 3 seconds and a test virus (EICAR) was rejected in about 2 seconds. AWS publishes no guaranteed scan time,
+so the app waits up to 3 minutes before asking the user to try again.
 
 The database accepts connections from any address on port 5432, but only over verified TLS with generated 32-character
 passwords (the Lambda has no fixed IP). Narrow `AllowedCidr` in `database.yml`, or move the Lambda into a VPC, to restrict it.

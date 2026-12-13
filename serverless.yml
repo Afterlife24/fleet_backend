@@ -38,6 +38,8 @@ provider:
             - s3:GetObject
             - s3:PutObject
             - s3:DeleteObject
+            # Reads the GuardDuty scan result (tag GuardDutyMalwareScanStatus) of an uploaded file.
+            - s3:GetObjectTagging
           Resource: !Sub '${UploadsBucket.Arn}/*'
         - Effect: Allow
           Action:

@@ -70,3 +70,10 @@ jobs:
 
       - name: Deploy with Serverless Framework
         run: npx --yes serverless@3 deploy --stage prod
+
+      # Virus scanning of uploads: Amazon GuardDuty Malware Protection for S3 on the uploads bucket. Runs after the
+      # deploy because the bucket belongs to that stack. A no-op when nothing changed.
+      - name: Turn on virus scanning for uploads (GuardDuty)
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name fleet-backend-api-prod --query "Stacks[0].Outputs[?OutputKey=='UploadsBucketName'].OutputValue" --output text)
+          aws cloudformation deploy --stack-name fleet-backend-api-malware-prod --template-file infra/malware-protection.yml --parameter-overrides BucketName="$BUCKET" --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset
