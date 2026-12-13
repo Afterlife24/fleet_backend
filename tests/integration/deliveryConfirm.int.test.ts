@@ -51,7 +51,10 @@ describe('create from a quotation', () => {
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     const dn = res.body;
     expect(dn).toMatchObject({ noteDate: START, qtNumber: q.quotationNo, fleetNo: m.fleetNo, confirmedAt: null, deliveredAt: null });
-    expect(dn.qrPayload).toBe(`AXLEOPS-DN:${admin.orgId}:${dn.id}:${q.quotationNo}:${START}:${m.fleetNo}`);
+    expect(dn.customerName).toEqual(expect.any(String));
+    expect(dn.qrPayload).toBe(
+      `AXLEOPS-DN:${admin.orgId}:${dn.id}:${q.quotationNo}:${START}:${m.fleetNo}|${encodeURIComponent(dn.customerName)}`,
+    );
     const bookings = await bookingsOf(q.id);
     expect(bookings).toEqual([
       { id: dn.bookingId, status: 'Allocated', reference: q.quotationNo, machine_id: m.id, start_date: START, end_date: END },
@@ -207,6 +210,17 @@ describe('QR checks', () => {
     expect((await h.call(admin, 'get', `/delivery-notes/${dn.id}`)).body).toMatchObject({ confirmedAt: null, rowVersion: dn.rowVersion });
   });
 
+  it('still accepts a QR printed before the customer was added, and refuses a changed customer', async () => {
+    const { q, m } = await crmQuotation();
+    const dn = (await createDn(admin, { quotationId: q.id })).body;
+    const bar = dn.qrPayload.lastIndexOf('|');
+    const tampered = await scan(supervisor, `${dn.qrPayload.slice(0, bar)}|Other%20Customer`);
+    expect(tampered.status).toBe(422);
+    expect(tampered.body.fieldErrors.payload).toBe('qr_mismatch');
+    const legacy = await scan(supervisor, `AXLEOPS-DN:${admin.orgId}:${dn.id}:${q.quotationNo}:${START}:${m.fleetNo}`);
+    expect(legacy.status, JSON.stringify(legacy.body)).toBe(200);
+    expect(legacy.body.confirmedAt).toEqual(expect.any(String));
+  });
   it('refuses a QR printed before the fleet changed', async () => {
     const { q, m } = await crmQuotation();
     const dn = (await createDn(admin, { quotationId: q.id })).body;

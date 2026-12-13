@@ -576,13 +576,28 @@ export function versionsRouter(): Router {
         await assertEvidenceOwner(tx, principal, type, ownerId, true);
         if (type === 'mqd_report') {
           // A completed MQD is locked: no new photos.
-          const mqd = await tx.query<{ number: string; completed_at: Date | null }>(
-            'SELECT number, completed_at FROM mqd_reports WHERE id = $1 FOR UPDATE', [ownerId],
+          const mqd = await tx.query<{ number: string; completed_at: Date | null; fields: Record<string, unknown> | null }>(
+            'SELECT number, completed_at, fields FROM mqd_reports WHERE id = $1 FOR UPDATE', [ownerId],
           );
           if (mqd.rows[0]?.completed_at) {
             throw new AppError('BUSINESS_RULE', `MQD ${mqd.rows[0].number} is completed; photos can no longer be added`, {
               mqdReportId: 'completed',
             });
+          }
+          // Stages: On Hire photos until On Hire is saved, then Off Hire photos (role prefix `off_`). A stored photo is never replaced.
+          const onHireSaved = mqd.rows[0]?.fields?.onHireSaved === 'true';
+          const offHirePhoto = input.photoRole.startsWith('off_');
+          if (offHirePhoto && !onHireSaved) {
+            throw new AppError('BUSINESS_RULE', 'Save On Hire before adding Off Hire photos', { photoRole: 'on_hire_not_saved' });
+          }
+          if (!offHirePhoto && onHireSaved) {
+            throw new AppError('BUSINESS_RULE', 'On Hire is saved; its photos can no longer be added', { photoRole: 'on_hire_locked' });
+          }
+          const existing = await tx.query(
+            'SELECT 1 FROM evidence_attachments WHERE mqd_report_id = $1 AND photo_role = $2 LIMIT 1', [ownerId, input.photoRole],
+          );
+          if ((existing.rowCount ?? 0) > 0) {
+            throw new AppError('BUSINESS_RULE', 'This photo is already stored and cannot be replaced', { photoRole: 'already_stored' });
           }
         }
         await loadAttachableFile(tx, input.fileId, IMAGES);

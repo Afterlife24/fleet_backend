@@ -103,6 +103,25 @@ function assertMqdEditable(m: { status: string; number: string }): void {
     throw new AppError('BUSINESS_RULE', `MQD ${m.number} is completed and can no longer be edited`, { status: 'completed' });
   }
 }
+/** Once On Hire is saved (fields.onHireSaved = 'true'), its header, notes and sign-off can no longer change. */
+const ON_HIRE_LOCKED_FIELDS = ['onHireSaved', 'onHireJA', 'onHireHirer', 'onHireDate', 'onHireHirerSign', 'leaserNote', 'hirerNote'];
+function assertOnHireUnchanged(
+  before: { fields: Record<string, unknown>; hirerName: string; reportDate: string; number: string },
+  patch: { fields?: Record<string, unknown>; hirerName?: string; reportDate?: string },
+): void {
+  if (before.fields?.onHireSaved !== 'true') return;
+  const changed: string[] = [];
+  if (patch.hirerName !== undefined && patch.hirerName !== before.hirerName) changed.push('hirerName');
+  if (patch.reportDate !== undefined && patch.reportDate !== before.reportDate) changed.push('reportDate');
+  if (patch.fields) {
+    for (const k of ON_HIRE_LOCKED_FIELDS) {
+      if (String(patch.fields[k] ?? '') !== String(before.fields[k] ?? '')) changed.push(k);
+    }
+  }
+  if (changed.length > 0) {
+    throw new AppError('BUSINESS_RULE', `MQD ${before.number}: On Hire is saved and can no longer be edited`, { fields: 'on_hire_locked' });
+  }
+}
 function assertFresh(actual: number, expected: number): void {
   if (actual !== expected) throw new AppError('STALE_VERSION', 'The record was changed by someone else; reload and retry');
 }
@@ -149,29 +168,40 @@ function duplicate(message: string, existingId: string): never {
 interface DnRow {
   id: string; org_id: string; number: string; booking_id: string; booking_reference: string; branch_id: string; note_date: string;
   delivery_address: string; delivered_at: Date | null; received_by_name: string | null; driver_name: string | null;
-  notes: string | null; fleet_no: string; customer_code: string; qt_number: string | null; confirmed_at: Date | null; confirmed_by: string | null;
+  notes: string | null; fleet_no: string; customer_code: string; customer_name: string; qt_number: string | null; confirmed_at: Date | null; confirmed_by: string | null;
   confirmed_by_name: string | null; created_at: Date; updated_at: Date; row_version: string;
 }
 
 /**
  * Delivery QR printed on the Delivery Note PDF:
- * `AXLEOPS-DN:<orgId>:<deliveryNoteId>:<QT number>:<delivery date YYYY-MM-DD>:<fleetNo>`.
+ * `AXLEOPS-DN:<orgId>:<deliveryNoteId>:<QT number>:<delivery date YYYY-MM-DD>:<fleetNo>|<customer name, URL-encoded>`.
+ * It carries the customer, fleet and quotation; the scan time is recorded by the server when the QR is scanned.
+ * Notes printed before the customer was added have no `|<customer>` part and are still accepted.
  */
 export const DN_QR_PREFIX = 'AXLEOPS-DN';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-export function deliveryQrPayload(orgId: string, noteId: string, qtNumber: string, deliveryDate: string, fleetNo: string): string {
-  return `${DN_QR_PREFIX}:${orgId}:${noteId}:${qtNumber}:${deliveryDate}:${fleetNo}`;
+export function deliveryQrPayload(
+  orgId: string, noteId: string, qtNumber: string, deliveryDate: string, fleetNo: string, customerName: string,
+): string {
+  return `${DN_QR_PREFIX}:${orgId}:${noteId}:${qtNumber}:${deliveryDate}:${fleetNo}|${encodeURIComponent(Array.from(customerName).slice(0, 30).join(''))}`;
 }
-export interface ParsedDeliveryQr { orgId: string; noteId: string; qtNumber: string; deliveryDate: string; fleetNo: string }
+export interface ParsedDeliveryQr { orgId: string; noteId: string; qtNumber: string; deliveryDate: string; fleetNo: string; customerName?: string }
 /**
  * Strict parse; the fleet number is the remainder (it may contain colons). A QR that is not a delivery note QR is
  * QR_INVALID. A delivery note QR of this company in the old layout (customer code, no date) must be printed again.
  */
 export function parseDeliveryQr(raw: unknown): ParsedDeliveryQr {
   const bad = () => new AppError('QR_INVALID', 'This is not a delivery note QR code', { payload: 'qr_invalid' });
-  if (typeof raw !== 'string' || raw.length > 512 || !raw.startsWith(`${DN_QR_PREFIX}:`)) throw bad();
-  const parts = raw.slice(DN_QR_PREFIX.length + 1).split(':');
+  if (typeof raw !== 'string' || raw.length > 1024 || !raw.startsWith(`${DN_QR_PREFIX}:`)) throw bad();
+  let body = raw.slice(DN_QR_PREFIX.length + 1);
+  let customerName: string | undefined;
+  const bar = body.lastIndexOf('|');
+  if (bar >= 0) {
+    try { customerName = decodeURIComponent(body.slice(bar + 1)); } catch { throw bad(); }
+    body = body.slice(0, bar);
+  }
+  const parts = body.split(':');
   if (parts.length < 4) throw bad();
   const [orgId, noteId, ...rest] = parts;
   if (!UUID_RE.test(orgId) || !UUID_RE.test(noteId)) throw bad();
@@ -180,7 +210,7 @@ export function parseDeliveryQr(raw: unknown): ParsedDeliveryQr {
   if (!qtNumber || qtNumber.trim() === '' || !DATE_RE.test(deliveryDate ?? '') || fleetNo.trim() === '') {
     throw new AppError('QR_INVALID', 'This delivery note QR is out of date; print the delivery note again', { payload: 'qr_mismatch' });
   }
-  return { orgId: orgId.toLowerCase(), noteId: noteId.toLowerCase(), qtNumber, deliveryDate, fleetNo };
+  return { orgId: orgId.toLowerCase(), noteId: noteId.toLowerCase(), qtNumber, deliveryDate, fleetNo, customerName };
 }
 
 export interface DeliveryNoteDto {
@@ -196,6 +226,7 @@ export interface DeliveryNoteDto {
   notes: string | null;
   /** The machine and customer of the booking (printed in the QR). */
   fleetNo: string;
+  customerName: string;
   customerCode: string;
   /** Quotation number of the booking's hire agreement; null for a booking without one. */
   qtNumber: string | null;
@@ -212,7 +243,7 @@ export interface DeliveryNoteDto {
 const DN_SPEC = {
   columns: `d.id, d.org_id, d.number, d.booking_id, b.reference AS booking_reference, b.branch_id,
     to_char(d.note_date, 'YYYY-MM-DD') AS note_date, d.delivery_address, d.delivered_at, d.received_by_name, d.driver_name, d.notes,
-    m.fleet_no, c.customer_code, qt.quotation_no AS qt_number, d.confirmed_at, d.confirmed_by,
+    m.fleet_no, c.customer_code, c.name AS customer_name, qt.quotation_no AS qt_number, d.confirmed_at, d.confirmed_by,
     (SELECT u.display_name FROM users u WHERE u.id = d.confirmed_by) AS confirmed_by_name,
     d.created_at, d.updated_at, d.row_version`,
   from: `delivery_notes d JOIN bookings b ON b.org_id = d.org_id AND b.id = d.booking_id
@@ -228,9 +259,9 @@ function dnToDto(r: DnRow): DeliveryNoteDto {
   return {
     id: r.id, number: r.number, bookingId: r.booking_id, bookingReference: r.booking_reference, noteDate: r.note_date,
     deliveryAddress: r.delivery_address, deliveredAt: iso(r.delivered_at), receivedByName: r.received_by_name,
-    driverName: r.driver_name, notes: r.notes, fleetNo: r.fleet_no, customerCode: r.customer_code,
+    driverName: r.driver_name, notes: r.notes, fleetNo: r.fleet_no, customerName: r.customer_name, customerCode: r.customer_code,
     qtNumber: r.qt_number,
-    qrPayload: deliveryQrPayload(r.org_id, r.id, r.qt_number ?? r.booking_reference, r.note_date, r.fleet_no),
+    qrPayload: deliveryQrPayload(r.org_id, r.id, r.qt_number ?? r.booking_reference, r.note_date, r.fleet_no, r.customer_name),
     confirmedAt: iso(r.confirmed_at), confirmedByName: r.confirmed_by_name,
     createdAt: r.created_at.toISOString(), updatedAt: r.updated_at.toISOString(), rowVersion: Number(r.row_version),
   };
@@ -687,7 +718,7 @@ async function bookingForQuotation(
   // If start hire is refused, the whole scan is refused and nothing changes.
   router.post('/delivery-notes/confirm-scan', requireAction('documents.write'), requireAction('bookings.start_hire'), async (req, res) => {
     const principal = principalWith(req, 'documents.write');
-    const { payload } = z.object({ payload: z.string().max(512) }).strict().parse(req.body ?? {});
+    const { payload } = z.object({ payload: z.string().max(1024) }).strict().parse(req.body ?? {});
     const qr = parseDeliveryQr(payload);
     // Another company's QR is answered exactly like an unknown one.
     if (qr.orgId !== principal.orgId) throw new AppError('QR_INVALID', 'This QR code is not for your company', { payload: 'qr_invalid' });
@@ -696,7 +727,9 @@ async function bookingForQuotation(
       if (before.confirmedAt) {
         throw new AppError('BUSINESS_RULE', `Delivery ${before.number} is already delivered`, { payload: 'already_delivered' });
       }
-      if (before.qrPayload !== payload) {
+      // Notes printed before the customer was added to the QR carry the same text without the |customer part.
+      const legacyPayload = before.qrPayload.slice(0, before.qrPayload.lastIndexOf('|'));
+      if (payload !== before.qrPayload && payload !== legacyPayload) {
         throw new AppError('QR_INVALID', 'The delivery note changed after it was printed (quotation, date or fleet); print the delivery note again', {
           payload: 'qr_mismatch',
         });
@@ -815,6 +848,7 @@ async function bookingForQuotation(
     const dto = await withTransaction(principal.orgId, async (tx) => {
       const before = mqdToDto(await loadScoped<MqdRow>(tx, principal, MQD_SPEC, id, true, 'documents.write'));
       assertMqdEditable(before);
+      assertOnHireUnchanged(before, patch);
       assertFresh(before.rowVersion, expected);
       const set: Record<string, unknown> = { updated_at: new Date(), updated_by: principal.userId };
       for (const [k, v] of Object.entries(patch)) set[MQD_COLUMN[k]] = k === 'fields' ? JSON.stringify(v) : v;

@@ -367,11 +367,14 @@ export function collectionRouter(): Router {
               ],
             );
 
+            // Saving the collection note marks the booking off hire as of the collection date. The booking itself becomes
+            // Returned (and the machine Available) only when the machine crosses the gate IN.
             if (!booking.off_hire_requested_at) {
               await tx.query(
-                `UPDATE bookings SET off_hire_requested_at = now(), updated_at = now(), updated_by = $2, row_version = row_version + 1
+                `UPDATE bookings SET off_hire_requested_at = coalesce($3::timestamptz, now()), updated_at = now(), updated_by = $2,
+                        row_version = row_version + 1
                   WHERE id = $1 AND off_hire_requested_at IS NULL`,
-                [bookingId, principal.userId],
+                [bookingId, principal.userId, input.scheduledCollectionAt ?? null],
               );
             }
 

@@ -43,6 +43,31 @@ describe('MQD save and complete', () => {
     expect((await addPhoto(m.id)).status).toBe(201);
   });
 
+  it('On Hire saved: On Hire is locked, photos are never replaced, Off Hire photos open', async () => {
+    const m = await newMqd();
+    const photo = async (role: string) => {
+      const up = await h.upload(admin, pngBytes(), 'p.png', 'image/png');
+      return h.create(admin, '/evidence', { fileId: up.body.id, mqdReportId: m.id, photoRole: role });
+    };
+    expect((await photo('off_photoBodyLeft')).status).toBe(422); // Off Hire before On Hire is saved
+    expect((await photo('photoBodyLeft')).status).toBe(201);
+    expect((await photo('photoBodyLeft')).status).toBe(422); // no replacing
+    const saved = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, m.rowVersion, {
+      fields: { hourMeter: '120', onHireJA: 'JKL', onHireSaved: 'true' },
+    });
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+    expect((await photo('photoPlatform')).status).toBe(422); // On Hire photos are locked
+    const edit = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, saved.body.rowVersion, {
+      fields: { hourMeter: '120', onHireJA: 'CHANGED', onHireSaved: 'true' },
+    });
+    expect(edit.status).toBe(422);
+    expect(edit.body.fieldErrors.fields).toBe('on_hire_locked');
+    const unlock = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, saved.body.rowVersion, { fields: { onHireJA: 'JKL' } });
+    expect(unlock.status).toBe(422);
+    expect((await photo('off_photoBodyLeft')).status).toBe(201);
+    expect((await photo('off_photoBodyLeft')).status).toBe(422);
+  });
+
   it('Complete locks the MQD: no edits, no new photos, and it cannot be completed twice', async () => {
     const m = await newMqd();
     const before = Date.now();
