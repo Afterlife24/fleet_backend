@@ -3,6 +3,7 @@ import serverless from 'serverless-http';
 import { createApp } from './app.js';
 import { createAuthRuntime } from './auth/index.js';
 import { loadConfig } from './config.js';
+import { isBinaryResponse } from './lambdaBinary.js';
 import { createDbProbe, createPool } from './db/pool.js';
 import { setTransactionPool } from './db/tx.js';
 import { createLogger } from './logger.js';
@@ -48,4 +49,5 @@ const app = createApp({
   },
 });
 
-export const handler = serverless(app);
+// PDFs and images (for example /files/:id/content) must go back base64-encoded, or their bytes are corrupted.
+export const handler = serverless(app, { binary: (headers: Record<string, unknown>) => isBinaryResponse(headers) });
