@@ -12,9 +12,17 @@ Resources:
       AutoVerifiedAttributes: [email]
       UsernameConfiguration:
         CaseSensitive: false
-      # Invite only: people are created by an administrator (npm run user:add), nobody can self-register.
+      # SaaS self sign-up: a new company owner registers from the sign-up page and confirms the emailed code;
+      # the API then creates the company (POST /signup/complete, verified email required).
+      # Administrators can still add people with `npm run user:add`.
       AdminCreateUserConfig:
-        AllowAdminCreateUserOnly: true
+        AllowAdminCreateUserOnly: false
+      VerificationMessageTemplate:
+        DefaultEmailOption: CONFIRM_WITH_CODE
+        EmailSubject: Your AxleOps verification code
+        EmailMessage: 'Your AxleOps verification code is {####}. It expires in 24 hours.'
+      # Cognito's built-in sender allows about 50 emails a day. Connect Amazon SES (EmailConfiguration) before
+      # opening sign-up to many customers.
       Policies:
         PasswordPolicy:
           MinimumLength: 10

@@ -8,7 +8,7 @@ import { recordAudit } from '../shared/audit.js';
 import { assertInScope, branchScopeClause } from '../shared/branchScope.js';
 import { decimal, isoDate, nullableText, pick, text } from '../shared/fields.js';
 import {
-  mapUniqueViolation, parseQuery, principalWith, requireAction, setVersionHeader, uuidParam, type Page,
+  mapUniqueViolation, parseQuery, pgError, principalWith, requireAction, setVersionHeader, uuidParam, type Page,
 } from '../shared/http.js';
 import { getIdempotency, idempotencyMiddleware, runIdempotent } from '../shared/idempotency.js';
 import { allocateNumber } from '../shared/numberAllocator.js';
@@ -163,13 +163,65 @@ function duplicate(message: string, existingId: string): never {
   throw new AppError('DUPLICATE', message, { bookingId: 'duplicate', existingId });
 }
 
+const PHASE_LABEL: Record<Phase, string> = { HIRE: 'On Hire (delivery)', COLLECTION: 'collection' };
+
+/**
+ * The duplicate MQD message names what is duplicated: the fleet, the booking, the phase and the existing MQD, e.g.
+ * "Fleet XYZ-007 already has an On Hire (delivery) MQD for booking QT-20260012: HMQD-20260003. Open it instead."
+ */
+async function mqdDuplicateMessage(
+  tx: TxClient, bookingId: string, phase: Phase, noteId: string | null,
+): Promise<{ message: string; existingId: string | null }> {
+  const r = await tx.query<{ fleet_no: string; reference: string; number: string | null; id: string | null; note_no: string | null }>(
+    `SELECT m.fleet_no, b.reference, q.number, q.id, cn.number AS note_no
+       FROM bookings b JOIN machines m ON m.org_id = b.org_id AND m.id = b.machine_id
+       LEFT JOIN mqd_reports q ON q.booking_id = b.id AND q.phase = $2 AND q.collection_note_id IS NOT DISTINCT FROM $3
+       LEFT JOIN collection_notes cn ON cn.id = $3
+      WHERE b.id = $1`,
+    [bookingId, phase, noteId],
+  );
+  const row = r.rows[0];
+  if (!row) return { message: 'An MQD report already exists for this booking and phase', existingId: null };
+  const scope = row.note_no ? ` and collection note ${row.note_no}` : '';
+  const existing = row.number ? `: ${row.number}. Open it instead of creating a new one` : '';
+  return {
+    message: `Fleet ${row.fleet_no} already has an ${PHASE_LABEL[phase]} MQD for booking ${row.reference}${scope}${existing}.`,
+    existingId: row.id,
+  };
+}
+
+/** Off Hire details needed to complete an On Hire MQD (the On Hire ones are required when On Hire is saved). */
+const OFF_HIRE_REQUIRED = ['offHireJA', 'offHireHirer', 'offHireDate'] as const;
+
+/**
+ * An On Hire MQD is completed in two steps: On Hire saved, then the Off Hire photos and details. Complete refuses it
+ * until both are there. Collection MQDs (from a collection note) have no stages and complete as before.
+ */
+async function assertMqdCompletable(tx: TxClient, m: MqdReportDto): Promise<void> {
+  if (m.phase !== 'HIRE') return;
+  const f = m.fields ?? {};
+  if (f.onHireSaved !== 'true') {
+    throw new AppError('BUSINESS_RULE', `MQD ${m.number}: save the On Hire photos and details first`, { status: 'on_hire_not_saved' });
+  }
+  const missing: Record<string, string> = {};
+  for (const k of OFF_HIRE_REQUIRED) if (String(f[k] ?? '').trim() === '') missing[k] = 'required';
+  if (f.offHireHirerSign !== 'true') missing.offHireHirerSign = 'required';
+  const photos = await tx.query("SELECT 1 FROM evidence_attachments WHERE mqd_report_id = $1 AND photo_role LIKE 'off\\_%' LIMIT 1", [m.id]);
+  if ((photos.rowCount ?? 0) === 0) missing.offHirePhotos = 'required';
+  if (Object.keys(missing).length > 0) {
+    throw new AppError('BUSINESS_RULE', `MQD ${m.number}: upload the Off Hire photos and fill in the Off Hire details before completing`, missing);
+  }
+}
+
 // ---------------------------------------------------------------- Delivery notes
 
 interface DnRow {
   id: string; org_id: string; number: string; booking_id: string; booking_reference: string; branch_id: string; note_date: string;
   delivery_address: string; delivered_at: Date | null; received_by_name: string | null; driver_name: string | null;
   notes: string | null; fleet_no: string; customer_code: string; customer_name: string; qt_number: string | null; confirmed_at: Date | null; confirmed_by: string | null;
-  confirmed_by_name: string | null; created_at: Date; updated_at: Date; row_version: string;
+  confirmed_by_name: string | null; confirmation_method: 'QR_SCAN' | 'MANUAL' | null; poc_name: string | null; poc_phone: string | null;
+  poc_email: string | null; asset_no: string; serial_no: string; machine_make: string; machine_model: string; agreement_no: string | null;
+  hire_start_date: string; hire_end_date: string; created_at: Date; updated_at: Date; row_version: string;
 }
 
 /**
@@ -232,9 +284,22 @@ export interface DeliveryNoteDto {
   qtNumber: string | null;
   /** Text to encode in the Delivery Note QR. */
   qrPayload: string;
-  /** Set when a Site Supervisor scanned the QR to confirm delivery. */
+  /** Set when the delivery was confirmed: a Site Supervisor scanned the QR, or someone pressed "Mark as delivered". */
   confirmedAt: string | null;
   confirmedByName: string | null;
+  confirmationMethod: 'QR_SCAN' | 'MANUAL' | null;
+  /** The quotation's POC (point of contact at the customer), printed on the note. */
+  pocName: string | null;
+  pocPhone: string | null;
+  pocEmail: string | null;
+  /** The booked machine and hire, printed on the note. */
+  assetNo: string;
+  serialNo: string;
+  machineMake: string;
+  machineModel: string;
+  agreementNo: string | null;
+  hireStartDate: string;
+  hireEndDate: string;
   createdAt: string;
   updatedAt: string;
   rowVersion: number;
@@ -244,10 +309,14 @@ const DN_SPEC = {
   columns: `d.id, d.org_id, d.number, d.booking_id, b.reference AS booking_reference, b.branch_id,
     to_char(d.note_date, 'YYYY-MM-DD') AS note_date, d.delivery_address, d.delivered_at, d.received_by_name, d.driver_name, d.notes,
     m.fleet_no, c.customer_code, c.name AS customer_name, qt.quotation_no AS qt_number, d.confirmed_at, d.confirmed_by,
-    (SELECT u.display_name FROM users u WHERE u.id = d.confirmed_by) AS confirmed_by_name,
+    (SELECT u.display_name FROM users u WHERE u.id = d.confirmed_by) AS confirmed_by_name, d.confirmation_method,
+    qt.contact_name AS poc_name, qt.contact_phone AS poc_phone, qt.email AS poc_email, m.asset_no, m.serial_no,
+    mm.make AS machine_make, mm.model AS machine_model, ha.agreement_no,
+    to_char(b.start_date, 'YYYY-MM-DD') AS hire_start_date, to_char(b.end_date, 'YYYY-MM-DD') AS hire_end_date,
     d.created_at, d.updated_at, d.row_version`,
   from: `delivery_notes d JOIN bookings b ON b.org_id = d.org_id AND b.id = d.booking_id
     JOIN machines m ON m.org_id = b.org_id AND m.id = b.machine_id
+    JOIN machine_models mm ON mm.org_id = m.org_id AND mm.id = m.model_id
     JOIN customers c ON c.org_id = b.org_id AND c.id = b.customer_id
     LEFT JOIN hire_agreements ha ON ha.org_id = b.org_id AND ha.id = b.hire_agreement_id
     LEFT JOIN quotations qt ON qt.org_id = ha.org_id AND qt.id = ha.quotation_id`,
@@ -262,7 +331,10 @@ function dnToDto(r: DnRow): DeliveryNoteDto {
     driverName: r.driver_name, notes: r.notes, fleetNo: r.fleet_no, customerName: r.customer_name, customerCode: r.customer_code,
     qtNumber: r.qt_number,
     qrPayload: deliveryQrPayload(r.org_id, r.id, r.qt_number ?? r.booking_reference, r.note_date, r.fleet_no, r.customer_name),
-    confirmedAt: iso(r.confirmed_at), confirmedByName: r.confirmed_by_name,
+    confirmedAt: iso(r.confirmed_at), confirmedByName: r.confirmed_by_name, confirmationMethod: r.confirmation_method,
+    pocName: r.poc_name, pocPhone: r.poc_phone, pocEmail: r.poc_email, assetNo: r.asset_no, serialNo: r.serial_no,
+    machineMake: r.machine_make, machineModel: r.machine_model, agreementNo: r.agreement_no,
+    hireStartDate: r.hire_start_date, hireEndDate: r.hire_end_date,
     createdAt: r.created_at.toISOString(), updatedAt: r.updated_at.toISOString(), rowVersion: Number(r.row_version),
   };
 }
@@ -556,8 +628,8 @@ async function bookingForQuotation(
   if (ownRecordsOnly(principal) && quotation.sales_user_id !== principal.userId) {
     throw new AppError('VALIDATION_ERROR', 'Quotation not found', { quotationId: 'not_found' });
   }
-  if (quotation.phase !== 'AWAITING' && quotation.phase !== 'WON') {
-    throw new AppError('BUSINESS_RULE', 'Only an Awaiting or Won quotation can be delivered', { quotationId: 'phase' });
+  if (quotation.phase === 'LOST') {
+    throw new AppError('BUSINESS_RULE', 'A Lost quotation cannot be delivered; reopen it first', { quotationId: 'phase' });
   }
   const a = await tx.query<{
     id: string; machine_id: string | null; serial_number: string | null; delivery_location: string | null;
@@ -608,7 +680,72 @@ async function bookingForQuotation(
     endDate: agreement.hire_end_date, deliveryAddress: address, contactPhone: phone,
   }, correlationId);
   return { bookingId, startDate: agreement.hire_start_date };
-}export function reportsRouter(): Router {
+}/**
+ * Marks a delivery note Delivered (now, by the caller), starts the hire of its booking (fleet On Hire, quotation Won) and
+ * records the audit event, in the caller's transaction. `check` runs on the locked note first (QR match or row version).
+ * An already delivered note, or a refused start hire, changes nothing.
+ */
+async function confirmDelivery(
+  tx: TxClient,
+  principal: Principal,
+  noteId: string,
+  correlationId: string,
+  opts: { method: 'QR_SCAN' | 'MANUAL'; field: string; check: (before: DeliveryNoteDto) => void; auditAfter: Record<string, unknown> },
+): Promise<DeliveryNoteDto> {
+  const before = dnToDto(await loadScoped<DnRow>(tx, principal, DN_SPEC, noteId, true, 'documents.write'));
+  if (before.confirmedAt) {
+    throw new AppError('BUSINESS_RULE', `Delivery ${before.number} is already delivered`, { [opts.field]: 'already_delivered' });
+  }
+  opts.check(before);
+  await tx.query(
+    `UPDATE delivery_notes SET confirmed_at = now(), confirmed_by = $2, delivered_at = now(), confirmation_method = $3,
+            updated_at = now(), updated_by = $2, row_version = row_version + 1
+      WHERE id = $1`,
+    [before.id, principal.userId, opts.method],
+  );
+  const hire = await startHireInTx(tx, principal, before.bookingId, {
+    source: opts.method === 'QR_SCAN' ? 'DELIVERY_SCAN' : 'DELIVERY_CONFIRMED',
+    sourceKey: `${opts.method === 'QR_SCAN' ? 'delivery_scan' : 'delivery_confirmed'}:${before.id}`,
+    correlationId,
+  });
+  const after = dnToDto(await loadScoped<DnRow>(tx, principal, DN_SPEC, before.id, false, 'documents.write'));
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId, action: 'delivery_note.confirmed', entityType: 'delivery_note', entityId: after.id,
+    correlationId, reason: opts.method === 'QR_SCAN' ? 'QR scan' : 'Marked as delivered',
+    before: { confirmedAt: null, deliveredAt: before.deliveredAt },
+    after: {
+      confirmedAt: after.confirmedAt, deliveredAt: after.deliveredAt, confirmationMethod: opts.method, customer: after.customerName,
+      ...opts.auditAfter, bookingStatus: hire.booking.status, quotationWon: hire.quotationWon,
+    },
+  });
+  return after;
+}
+
+/** An Awaiting or Tender quotation becomes Won when its delivery note is raised (history source SYSTEM, audited). */
+async function winQuotationForDeliveryNote(
+  tx: TxClient, principal: Principal, quotationId: string, dnNumber: string, correlationId: string,
+): Promise<void> {
+  const q = await tx.query<{ phase: string }>('SELECT phase FROM quotations WHERE id = $1 FOR UPDATE', [quotationId]);
+  const phase = q.rows[0]?.phase;
+  if (phase !== 'AWAITING' && phase !== 'TENDER') return;
+  await tx.query(
+    `UPDATE quotations SET phase = 'WON', won_at = now(), updated_at = now(), updated_by = $2, row_version = row_version + 1 WHERE id = $1`,
+    [quotationId, principal.userId],
+  );
+  const reason = `Automatic: delivery note ${dnNumber} raised`;
+  await tx.query(
+    `INSERT INTO quotation_phase_history (org_id, quotation_id, from_phase, to_phase, actor_user_id, reason, source, source_key, created_by)
+     VALUES ($1, $2, $3, 'WON', $4, $5, 'SYSTEM', $6, $4)
+     ON CONFLICT (org_id, source_key) DO NOTHING`,
+    [principal.orgId, quotationId, phase, principal.userId, reason, `delivery_note:${dnNumber}`],
+  );
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId, action: 'quotation.won_automatic', entityType: 'quotation', entityId: quotationId,
+    correlationId, reason, before: { phase }, after: { phase: 'WON' },
+  });
+}
+
+export function reportsRouter(): Router {
   const router = Router();
 
   // ------------------------------------------------------------ Delivery notes
@@ -625,18 +762,13 @@ async function bookingForQuotation(
     );
   });
 
-  // Quotations a delivery note can be raised for: Awaiting or Won, with a hire agreement that has its fleet and hire dates
-  // and no delivery note yet. The fleet is the one of the quotation's live booking, else the agreement's own fleet, else the
-  // machine with the agreement's serial number.
+  // Quotations for a new delivery note: every quotation except Lost ones. `available` is false (with `reason`) when the note
+  // cannot be raised yet: no fleet or hire dates in the hire agreement, or a delivery note already exists. The fleet is the one
+  // of the quotation's live booking, else the agreement's own fleet, else the machine with the agreement's serial number.
   router.get('/delivery-notes/quotations', async (req, res) => {
     const principal = principalWith(req, 'documents.read');
     const params: unknown[] = [];
-    const where = [
-      "q.phase IN ('AWAITING', 'WON')",
-      'ha.hire_start_date IS NOT NULL AND ha.hire_end_date IS NOT NULL',
-      `NOT EXISTS (SELECT 1 FROM delivery_notes d JOIN bookings db ON db.org_id = d.org_id AND db.id = d.booking_id
-                    WHERE db.hire_agreement_id = ha.id)`,
-    ];
+    const where = ["q.phase <> 'LOST'"];
     const scope = branchScopeClause(principal, 'q.branch_id', params, true);
     if (scope) where.push(scope);
     if (ownRecordsOnly(principal)) {
@@ -645,31 +777,39 @@ async function bookingForQuotation(
     }
     const rows = await withTransaction(principal.orgId, (tx) =>
       tx.query<{
-        quotation_id: string; quotation_no: string; phase: string; customer_name: string; fleet_no: string;
-        hire_start_date: string; hire_end_date: string; delivery_address: string | null;
+        quotation_id: string; quotation_no: string; phase: string; customer_name: string; fleet_no: string | null;
+        hire_start_date: string | null; hire_end_date: string | null; delivery_address: string | null; dn_number: string | null;
       }>(
         `SELECT q.id AS quotation_id, q.quotation_no, q.phase, c.name AS customer_name, m.fleet_no,
                 to_char(ha.hire_start_date, 'YYYY-MM-DD') AS hire_start_date, to_char(ha.hire_end_date, 'YYYY-MM-DD') AS hire_end_date,
-                COALESCE(lb.delivery_address, ha.delivery_location) AS delivery_address
+                COALESCE(lb.delivery_address, ha.delivery_location) AS delivery_address, dn.number AS dn_number
            FROM quotations q
-           JOIN hire_agreements ha ON ha.org_id = q.org_id AND ha.quotation_id = q.id AND ha.status <> 'Cancelled'
            JOIN customers c ON c.org_id = q.org_id AND c.id = q.customer_id
+           LEFT JOIN hire_agreements ha ON ha.org_id = q.org_id AND ha.quotation_id = q.id AND ha.status <> 'Cancelled'
            LEFT JOIN LATERAL (SELECT lb.machine_id, lb.delivery_address FROM bookings lb
                                WHERE lb.hire_agreement_id = ha.id AND lb.status NOT IN ('Cancelled', 'Returned')
                                ORDER BY lb.created_at LIMIT 1) lb ON true
-           JOIN machines m ON m.org_id = q.org_id AND m.id = COALESCE(
+           LEFT JOIN machines m ON m.org_id = q.org_id AND m.id = COALESCE(
                   lb.machine_id, ha.machine_id,
                   (SELECT sm.id FROM machines sm WHERE sm.org_id = ha.org_id AND sm.serial_no = ha.serial_number))
+           LEFT JOIN LATERAL (SELECT d.number FROM delivery_notes d JOIN bookings db ON db.org_id = d.org_id AND db.id = d.booking_id
+                               WHERE db.hire_agreement_id = ha.id ORDER BY d.created_at LIMIT 1) dn ON true
           WHERE ${where.join(' AND ')}
           ORDER BY q.quotation_no DESC`,
         params,
       ),
     );
     res.json({
-      items: rows.rows.map((r) => ({
-        quotationId: r.quotation_id, quotationNo: r.quotation_no, phase: r.phase, customerName: r.customer_name, fleetNo: r.fleet_no,
-        hireStartDate: r.hire_start_date, hireEndDate: r.hire_end_date, deliveryAddress: r.delivery_address,
-      })),
+      items: rows.rows.map((r) => {
+        const reason = r.dn_number ? `has delivery note ${r.dn_number}`
+          : !r.hire_start_date || !r.hire_end_date ? 'fill in the hire agreement dates first'
+            : !r.fleet_no ? 'choose the fleet in the hire agreement first' : null;
+        return {
+          quotationId: r.quotation_id, quotationNo: r.quotation_no, phase: r.phase, customerName: r.customer_name, fleetNo: r.fleet_no,
+          hireStartDate: r.hire_start_date, hireEndDate: r.hire_end_date, deliveryAddress: r.delivery_address,
+          available: reason === null, reason,
+        };
+      }),
     });
   });
   router.get('/delivery-notes/:id', async (req, res) => {
@@ -705,6 +845,8 @@ async function bookingForQuotation(
             actorUserId: principal.userId, action: 'delivery_note.created', entityType: 'delivery_note', entityId: dto.id,
             correlationId: req.correlationId, after: dto,
           });
+          // Raising a delivery note for a quotation wins it, in the same transaction.
+          await winQuotationForDeliveryNote(tx, principal, input.quotationId, dto.number, req.correlationId);
           return { status: 201, body: dto };
         }),
       );
@@ -722,43 +864,44 @@ async function bookingForQuotation(
     const qr = parseDeliveryQr(payload);
     // Another company's QR is answered exactly like an unknown one.
     if (qr.orgId !== principal.orgId) throw new AppError('QR_INVALID', 'This QR code is not for your company', { payload: 'qr_invalid' });
-    const dto = await withTransaction(principal.orgId, async (tx) => {
-      const before = dnToDto(await loadScoped<DnRow>(tx, principal, DN_SPEC, qr.noteId, true, 'documents.write'));
-      if (before.confirmedAt) {
-        throw new AppError('BUSINESS_RULE', `Delivery ${before.number} is already delivered`, { payload: 'already_delivered' });
-      }
-      // Notes printed before the customer was added to the QR carry the same text without the |customer part.
-      const legacyPayload = before.qrPayload.slice(0, before.qrPayload.lastIndexOf('|'));
-      if (payload !== before.qrPayload && payload !== legacyPayload) {
-        throw new AppError('QR_INVALID', 'The delivery note changed after it was printed (quotation, date or fleet); print the delivery note again', {
-          payload: 'qr_mismatch',
-        });
-      }
-      const note = await tx.query<{ booking_id: string }>('SELECT booking_id FROM delivery_notes WHERE id = $1', [before.id]);
-      await tx.query(
-        `UPDATE delivery_notes SET confirmed_at = now(), confirmed_by = $2, delivered_at = now(),
-                updated_at = now(), updated_by = $2, row_version = row_version + 1
-          WHERE id = $1`,
-        [before.id, principal.userId],
-      );
-      const hire = await startHireInTx(tx, principal, note.rows[0].booking_id, {
-        source: 'DELIVERY_SCAN', sourceKey: `delivery_scan:${before.id}`, correlationId: req.correlationId,
-      });
-      const after = dnToDto(await loadScoped<DnRow>(tx, principal, DN_SPEC, before.id, false, 'documents.write'));
-      await recordAudit(tx, principal.orgId, {
-        actorUserId: principal.userId, action: 'delivery_note.confirmed', entityType: 'delivery_note', entityId: after.id,
-        correlationId: req.correlationId, reason: 'QR scan',
-        before: { confirmedAt: null, deliveredAt: before.deliveredAt },
-        after: {
-          confirmedAt: after.confirmedAt, deliveredAt: after.deliveredAt, qtNumber: qr.qtNumber, deliveryDate: qr.deliveryDate,
-          fleetNo: qr.fleetNo, bookingStatus: hire.booking.status, quotationWon: hire.quotationWon,
+    const dto = await withTransaction(principal.orgId, (tx) =>
+      confirmDelivery(tx, principal, qr.noteId, req.correlationId, {
+        method: 'QR_SCAN',
+        field: 'payload',
+        check: (before) => {
+          // Notes printed before the customer was added to the QR carry the same text without the |customer part.
+          const legacyPayload = before.qrPayload.slice(0, before.qrPayload.lastIndexOf('|'));
+          if (payload !== before.qrPayload && payload !== legacyPayload) {
+            throw new AppError('QR_INVALID', 'The delivery note changed after it was printed (quotation, date or fleet); print the delivery note again', {
+              payload: 'qr_mismatch',
+            });
+          }
         },
-      });
-      return after;
-    });
+        auditAfter: { qtNumber: qr.qtNumber, deliveryDate: qr.deliveryDate, fleetNo: qr.fleetNo },
+      }),
+    );
     setVersionHeader(res, dto.rowVersion);
     res.json(dto);
-  });  router.patch('/delivery-notes/:id', async (req, res) => {
+  });
+  // "Mark as delivered" in the Delivery Note screen, after the user confirmed the company and date in a popup. Same effect
+  // as the QR scan (Delivered, fleet On Hire, quotation Won), all or nothing. If-Match carries the version the user saw.
+  router.post('/delivery-notes/:id/deliver', requireAction('documents.write'), requireAction('bookings.start_hire'), async (req, res) => {
+    const principal = principalWith(req, 'documents.write');
+    const id = uuidParam(req);
+    const expected = parseIfMatch(req.headers['if-match']);
+    z.object({}).strict().parse(req.body ?? {});
+    const dto = await withTransaction(principal.orgId, (tx) =>
+      confirmDelivery(tx, principal, id, req.correlationId, {
+        method: 'MANUAL',
+        field: 'id',
+        check: (before) => assertFresh(before.rowVersion, expected),
+        auditAfter: {},
+      }),
+    );
+    setVersionHeader(res, dto.rowVersion);
+    res.json(dto);
+  });
+  router.patch('/delivery-notes/:id', async (req, res) => {
     const principal = principalWith(req, 'documents.write');
     const id = uuidParam(req);
     const expected = parseIfMatch(req.headers['if-match']);
@@ -816,7 +959,7 @@ async function bookingForQuotation(
           const booking = await loadBooking(tx, principal, input.bookingId, 'documents.write');
           const noteId = await assertScope(tx, input.phase, booking.id, input.collectionNoteId);
           const dupId = await existingReport(tx, 'mqd_reports', booking.id, input.phase, noteId);
-          if (dupId) duplicate('An MQD report already exists for this scope', dupId);
+          if (dupId) duplicate((await mqdDuplicateMessage(tx, booking.id, input.phase, noteId)).message, dupId);
           const number = await allocateNumber(tx, principal.orgId, input.phase === 'HIRE' ? 'HMQD' : 'MQD');
           const ins = await tx.query<{ id: string }>(
             `INSERT INTO mqd_reports (org_id, number, booking_id, collection_note_id, phase, report_date, hirer_name,
@@ -834,7 +977,15 @@ async function bookingForQuotation(
         }),
       );
     } catch (err) {
-      mapUniqueViolation(err, mqdDuplicates, 'An MQD report already exists for this scope');
+      // Two creates at the same time: the unique index stops the second; name what it collided with.
+      if (pgError(err).code === '23505' && Object.keys(mqdDuplicates).includes(pgError(err).constraint ?? '')) {
+        const dup = await withTransaction(principal.orgId, async (tx) => {
+          const noteId = input.phase === 'COLLECTION' ? input.collectionNoteId ?? null : null;
+          return mqdDuplicateMessage(tx, input.bookingId, input.phase, noteId);
+        });
+        throw new AppError('DUPLICATE', dup.message, { bookingId: 'duplicate', ...(dup.existingId ? { existingId: dup.existingId } : {}) });
+      }
+      throw err;
     }
     res.status(result.status).json(result.body);
   });
@@ -878,6 +1029,7 @@ async function bookingForQuotation(
         throw new AppError('BUSINESS_RULE', `MQD ${before.number} is already completed`, { status: 'already_completed' });
       }
       assertFresh(before.rowVersion, expected);
+      await assertMqdCompletable(tx, before);
       await tx.query(
         `UPDATE mqd_reports SET completed_at = now(), completed_by = $2, updated_at = now(), updated_by = $2, row_version = row_version + 1
           WHERE id = $1`,

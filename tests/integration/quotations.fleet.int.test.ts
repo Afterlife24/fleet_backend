@@ -61,7 +61,7 @@ describe('create with fleet and hire dates', () => {
 
   it('refuses a partial set, an end date before the start date and an unknown fleet', async () => {
     const machine = await newMachine(h, admin);
-    const base = { customerId, opportunity: 'Boom lift hire', amount: '1000' };
+    const base = { customerId, amount: '1000' };
     for (const extra of [
       { machineId: machine.id },
       { hireStartDate: '2026-12-10', hireEndDate: '2027-03-09' },
@@ -78,7 +78,7 @@ describe('create with fleet and hire dates', () => {
     const foreign = await newMachine(h, other);
     const before = await h.sql<{ n: string }>(admin, 'SELECT count(*) AS n FROM quotations');
     const res = await h.create(admin, '/quotations', {
-      customerId, opportunity: 'Boom lift hire', amount: '1000', machineId: foreign.id, hireStartDate: '2026-12-10', hireEndDate: '2027-03-09',
+      customerId, amount: '1000', machineId: foreign.id, hireStartDate: '2026-12-10', hireEndDate: '2027-03-09',
     });
     expect(res.status).toBe(422);
     const after = await h.sql<{ n: string }>(admin, 'SELECT count(*) AS n FROM quotations');

@@ -1,5 +1,5 @@
-// Delivery note from a quotation: date rule, QR content, and one supervisor scan that marks the note Delivered,
-// puts the fleet On Hire and makes the quotation Won.
+// Delivery note from a quotation: date rule, QR content, the quotation becoming Won when its note is raised, and one
+// supervisor scan (or "Mark as delivered") that marks the note Delivered and puts the fleet On Hire.
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHarness, type Actor, type Harness } from './apiHarness.js';
 import { advance, changePhase, newCustomer, newQuotation } from './crmFixtures.js';
@@ -76,10 +76,15 @@ describe('create from a quotation', () => {
     expect(ok.status, JSON.stringify(ok.body)).toBe(201);
   });
 
-  it('accepts Awaiting and Won quotations only, and a quotation whose agreement has no hire dates is refused', async () => {
+  it('accepts any quotation except a Lost one, and a quotation whose agreement has no hire dates is refused', async () => {
     const tender = await crmQuotation();
     await advance(h, admin, tender.q.id, ['TENDER']);
-    expect((await createDn(admin, { quotationId: tender.q.id })).status).toBe(422);
+    expect((await createDn(admin, { quotationId: tender.q.id })).status).toBe(201);
+    const lost = await crmQuotation();
+    await advance(h, admin, lost.q.id, ['LOST']);
+    const refused = await createDn(admin, { quotationId: lost.q.id });
+    expect(refused.status).toBe(422);
+    expect(refused.body.fieldErrors.quotationId).toBe('phase');
     const won = await crmQuotation();
     expect((await changePhase(h, admin, won.q.id, won.q.rowVersion, { toPhase: 'WON' })).status).toBe(200);
     expect((await createDn(admin, { quotationId: won.q.id })).status).toBe(201);
@@ -99,16 +104,25 @@ describe('create from a quotation', () => {
     expect((await bookingsOf(q.id))[0]).toMatchObject({ status: 'Allocated', machine_id: m.id });
   });
 
-  it('lists the deliverable quotations until they have a delivery note', async () => {
+  it('lists every quotation except Lost ones, marking those that cannot get a delivery note and why', async () => {
     const { q, m } = await crmQuotation();
+    const tender = await crmQuotation();
+    await advance(h, admin, tender.q.id, ['TENDER']);
+    const lost = await crmQuotation();
+    await advance(h, admin, lost.q.id, ['LOST']);
+    const blank = await newQuotation(h, admin, customerId);
+    const list = async () => (await h.call(admin, 'get', '/delivery-notes/quotations')).body.items as Array<Record<string, unknown>>;
+    const byId = async (id: string) => (await list()).find((i) => i.quotationId === id);
     const before = await h.call(admin, 'get', '/delivery-notes/quotations');
     expect(before.status).toBe(200);
-    expect(before.body.items).toContainEqual(expect.objectContaining({
-      quotationId: q.id, quotationNo: q.quotationNo, fleetNo: m.fleetNo, hireStartDate: START, hireEndDate: END,
-    }));
-    await createDn(admin, { quotationId: q.id });
-    const after = await h.call(admin, 'get', '/delivery-notes/quotations');
-    expect(after.body.items.map((i: { quotationId: string }) => i.quotationId)).not.toContain(q.id);
+    expect(await byId(q.id)).toMatchObject({
+      quotationNo: q.quotationNo, phase: 'AWAITING', fleetNo: m.fleetNo, hireStartDate: START, hireEndDate: END, available: true, reason: null,
+    });
+    expect(await byId(tender.q.id)).toMatchObject({ phase: 'TENDER', available: true });
+    expect(await byId(lost.q.id)).toBeUndefined();
+    expect(await byId(blank.id)).toMatchObject({ available: false, reason: 'fill in the hire agreement dates first', fleetNo: null });
+    const dn = (await createDn(admin, { quotationId: q.id })).body;
+    expect(await byId(q.id)).toMatchObject({ phase: 'WON', available: false, reason: `has delivery note ${dn.number}` });
   });
 
   it('a supervisor may not create the planner booking, but may raise the note once a booking exists', async () => {
@@ -122,16 +136,84 @@ describe('create from a quotation', () => {
   });
 });
 
+describe('raising the delivery note wins the quotation', () => {
+  it('moves an Awaiting or Tender quotation to Won with a history row and an audit event', async () => {
+    for (const path of [[], ['TENDER']] as const) {
+      const { q } = await crmQuotation();
+      if (path.length) await advance(h, admin, q.id, [...path]);
+      const from = path.length ? 'TENDER' : 'AWAITING';
+      const dn = (await createDn(admin, { quotationId: q.id })).body;
+      expect(await phaseOf(q.id)).toBe('WON');
+      const history = await rows<{ from_phase: string; source: string; reason: string }>(
+        "SELECT from_phase, source, reason FROM quotation_phase_history WHERE quotation_id = $1 AND to_phase = 'WON'", [q.id],
+      );
+      expect(history).toEqual([{ from_phase: from, source: 'SYSTEM', reason: `Automatic: delivery note ${dn.number} raised` }]);
+      const audits = await h.audit(admin, 'quotation.won_automatic');
+      expect(audits.some((a) => a.reason === `Automatic: delivery note ${dn.number} raised`)).toBe(true);
+    }
+  });
+  it('leaves a Won quotation as it is, and a refused delivery note does not win the quotation', async () => {
+    const won = await crmQuotation();
+    expect((await changePhase(h, admin, won.q.id, won.q.rowVersion, { toPhase: 'WON' })).status).toBe(200);
+    expect((await createDn(admin, { quotationId: won.q.id })).status).toBe(201);
+    expect(await rows("SELECT 1 FROM quotation_phase_history WHERE quotation_id = $1 AND to_phase = 'WON'", [won.q.id])).toHaveLength(1);
+    const { q } = await crmQuotation();
+    expect((await createDn(admin, { quotationId: q.id, noteDate: '2026-12-11' })).status).toBe(422);
+    expect(await phaseOf(q.id)).toBe('AWAITING');
+  });
+});
+
+describe('Mark as delivered (confirmed in the app)', () => {
+  const deliver = (a: Actor, id: string, version?: number) => {
+    const call = h.call(a, 'post', `/delivery-notes/${id}/deliver`);
+    return (version === undefined ? call : call.set('If-Match', String(version))).send({});
+  };
+  it('marks the note Delivered (MANUAL), puts the fleet On Hire, and needs the version and the permissions', async () => {
+    const { q, m } = await crmQuotation();
+    const dn = (await createDn(admin, { quotationId: q.id })).body;
+    expect(dn).toMatchObject({ confirmationMethod: null, pocName: 'Contact Person', pocPhone: '+971 4 000 0000', assetNo: m.assetNo, hireStartDate: START });
+    expect((await deliver(admin, dn.id)).status).toBe(428);
+    expect((await deliver(security, dn.id, dn.rowVersion)).status).toBe(403);
+    expect((await deliver(admin, dn.id, dn.rowVersion + 5)).body.code).toBe('STALE_VERSION');
+    expect((await h.call(admin, 'post', `/delivery-notes/${dn.id}/deliver`).set('If-Match', String(dn.rowVersion)).send({ x: 1 })).status).toBe(422);
+    const before = Date.now();
+    const ok = await deliver(admin, dn.id, dn.rowVersion);
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    expect(ok.body).toMatchObject({ id: dn.id, confirmationMethod: 'MANUAL', confirmedByName: 'Test User', rowVersion: dn.rowVersion + 1 });
+    expect(Date.parse(ok.body.deliveredAt)).toBeGreaterThanOrEqual(before - 5000);
+    expect((await bookingsOf(q.id))[0].status).toBe('On Hire');
+    expect((await rows<{ operational_status: string }>('SELECT operational_status FROM machines WHERE id = $1', [m.id]))[0].operational_status).toBe('On Hire');
+    const audit = (await h.audit(admin, 'delivery_note.confirmed')).find((a) => (a.after_data as { confirmationMethod?: string })?.confirmationMethod === 'MANUAL');
+    expect(audit?.reason).toBe('Marked as delivered');
+    const again = await deliver(admin, dn.id, ok.body.rowVersion);
+    expect(again.status).toBe(422);
+    expect(again.body.fieldErrors.id).toBe('already_delivered');
+    // The QR of a note delivered this way is refused too.
+    expect((await scan(supervisor, dn.qrPayload)).body.fieldErrors.payload).toBe('already_delivered');
+  });
+  it('changes nothing when the hire cannot start, and another company cannot deliver the note', async () => {
+    const { q, m } = await crmQuotation();
+    const dn = (await createDn(admin, { quotationId: q.id })).body;
+    expect((await deliver(other, dn.id, dn.rowVersion)).status).toBe(404);
+    await h.sql(admin, "UPDATE machines SET readiness_status = 'BLOCKED' WHERE id = $1", [m.id]);
+    const res = await deliver(admin, dn.id, dn.rowVersion);
+    expect(res.status).toBe(422);
+    expect(res.body.fieldErrors.machineId).toBe('not_ready');
+    expect((await h.call(admin, 'get', `/delivery-notes/${dn.id}`)).body).toMatchObject({ confirmedAt: null, confirmationMethod: null, rowVersion: dn.rowVersion });
+    expect((await bookingsOf(q.id))[0].status).toBe('Allocated');
+  });
+});
+
 describe('one scan: Delivered, On Hire, Won', () => {
-  it('a supervisor scan marks the note Delivered, puts the fleet On Hire and makes the quotation Won; Security is refused', async () => {
+  it('a supervisor scan marks the note Delivered and puts the fleet On Hire; Security is refused', async () => {
     const { q, m } = await crmQuotation();
     const dn = (await createDn(admin, { quotationId: q.id })).body;
     expect((await scan(security, dn.qrPayload)).status).toBe(403);
-    expect(await phaseOf(q.id)).toBe('AWAITING');
+    expect(await phaseOf(q.id)).toBe('WON'); // won when the note was raised
     const before = Date.now();
     const ok = await scan(supervisor, dn.qrPayload);
     expect(ok.status, JSON.stringify(ok.body)).toBe(200);
-    expect(ok.body).toMatchObject({ id: dn.id, confirmedByName: 'Extra User', rowVersion: dn.rowVersion + 1 });
+    expect(ok.body).toMatchObject({ id: dn.id, confirmedByName: 'Extra User', confirmationMethod: 'QR_SCAN', rowVersion: dn.rowVersion + 1 });
     expect(Date.parse(ok.body.confirmedAt)).toBeGreaterThanOrEqual(before - 5000);
     expect(ok.body.deliveredAt).toBe(ok.body.confirmedAt);
     expect((await bookingsOf(q.id))[0].status).toBe('On Hire');
@@ -140,7 +222,8 @@ describe('one scan: Delivered, On Hire, Won', () => {
     const history = await rows<{ source: string; to_phase: string }>(
       "SELECT source, to_phase FROM quotation_phase_history WHERE quotation_id = $1 AND to_phase = 'WON'", [q.id],
     );
-    expect(history).toEqual([{ source: 'ON_HIRE', to_phase: 'WON' }]);
+    // Won once, when the note was raised; starting the hire does not add a second Won.
+    expect(history).toEqual([{ source: 'SYSTEM', to_phase: 'WON' }]);
     expect((await h.audit(admin, 'delivery_note.confirmed')).map((e) => e.actor_user_id)).toContain(supervisor.userId);
     expect((await h.audit(admin, 'booking.hire_started')).length).toBeGreaterThanOrEqual(1);
     const again = await scan(supervisor, dn.qrPayload);
@@ -159,7 +242,6 @@ describe('one scan: Delivered, On Hire, Won', () => {
     const after = (await h.call(admin, 'get', `/delivery-notes/${dn.id}`)).body;
     expect(after).toMatchObject({ confirmedAt: null, deliveredAt: null, rowVersion: dn.rowVersion });
     expect((await bookingsOf(q.id))[0].status).toBe('Allocated');
-    expect(await phaseOf(q.id)).toBe('AWAITING');
     await h.sql(admin, "UPDATE machines SET readiness_status = 'READY' WHERE id = $1", [m.id]);
     expect((await scan(supervisor, dn.qrPayload)).status).toBe(200);
   });

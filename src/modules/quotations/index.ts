@@ -8,7 +8,7 @@ import { AppError } from '../../errors.js';
 import { recordAudit } from '../shared/audit.js';
 import { assertActiveBranch, assertInScope, assertWritableBranch, branchScopeClause, loadFieldDefs } from '../shared/branchScope.js';
 import { validateCustomAttributes } from '../shared/customAttributes.js';
-import { decimal, isoDate, nullableText, pick, text } from '../shared/fields.js';
+import { decimal, isoDate, nullableText, pick } from '../shared/fields.js';
 import {
   likePattern, parseQuery, principalWith, requireAction, setVersionHeader, uuidParam, type Page,
 } from '../shared/http.js';
@@ -39,7 +39,6 @@ export interface QuotationRow {
   branch_id: string | null;
   customer_id: string;
   quotation_no: string;
-  opportunity: string;
   email: string | null;
   crm_ha_reference: string | null;
   amount: string;
@@ -73,7 +72,7 @@ export interface QuotationDto {
   branchId: string | null;
   customerId: string;
   quotationNo: string;
-  opportunity: string;
+  /** POC email (point of contact at the customer); defaults to the customer's email. */
   email: string | null;
   crmHaReference: string | null;
   amount: string;
@@ -90,6 +89,7 @@ export interface QuotationDto {
   probability: number | null;
   /** 0-3 stars. */
   priority: number;
+  /** POC contact name and phone; required on new quotations, default to the customer's contact person and phone. */
   contactName: string | null;
   contactPhone: string | null;
   expectedClosing: string | null;
@@ -121,7 +121,7 @@ export interface PhaseHistoryDto {
 export const QUOTATION_SOURCES = ['Website', 'Referral', 'Phone', 'Email', 'Walk-in', 'Tender portal', 'Repeat customer', 'Other'] as const;
 export type QuotationSource = (typeof QUOTATION_SOURCES)[number];
 
-const COLUMNS = `id, branch_id, customer_id, quotation_no, opportunity, email, crm_ha_reference, amount, currency_code, phase,
+const COLUMNS = `id, branch_id, customer_id, quotation_no, email, crm_ha_reference, amount, currency_code, phase,
   sales_user_id, to_char(valid_until, 'YYYY-MM-DD') AS valid_until, lost_reason, lost_at, lost_by, won_at, notes,
   probability, priority, contact_name, contact_phone, to_char(expected_closing, 'YYYY-MM-DD') AS expected_closing, source,
   referred_by, tags,
@@ -135,7 +135,6 @@ export function quotationToDto(r: QuotationRow): QuotationDto {
     branchId: r.branch_id,
     customerId: r.customer_id,
     quotationNo: r.quotation_no,
-    opportunity: r.opportunity,
     email: r.email,
     crmHaReference: r.crm_ha_reference,
     amount: r.amount,
@@ -167,7 +166,6 @@ export function quotationToDto(r: QuotationRow): QuotationDto {
 
 const fields = {
   customerId: z.uuid(),
-  opportunity: text(200),
   email: z.union([z.string().trim().toLowerCase().pipe(z.email().max(254)), z.null()]),
   crmHaReference: nullableText(100),
   amount: decimal(14, 6),
@@ -190,7 +188,7 @@ const fields = {
 const createSchema = z
   .object({
     customerId: fields.customerId,
-    opportunity: fields.opportunity,
+    // POC details: missing ones are taken from the customer (contact person, phone, email); all three are required.
     email: fields.email.optional(),
     crmHaReference: fields.crmHaReference.optional(),
     amount: fields.amount,
@@ -237,12 +235,11 @@ const listSchema = z.object({
 });
 
 const SORTS = {
-  createdAt: 'created_at', number: 'quotation_no', amount: 'amount', phase: 'phase', opportunity: 'lower(opportunity)',
+  createdAt: 'created_at', number: 'quotation_no', amount: 'amount', phase: 'phase',
 };
 
 const COLUMN_BY_FIELD: Record<string, string> = {
   customerId: 'customer_id',
-  opportunity: 'opportunity',
   email: 'email',
   crmHaReference: 'crm_ha_reference',
   amount: 'amount',
@@ -296,9 +293,16 @@ export function quotationVisibilityClauses(principal: Principal, alias: string, 
   return where;
 }
 
+interface CustomerForQuotation {
+  branch_id: string | null;
+  attn: string | null;
+  phone: string | null;
+  email: string | null;
+}
+
 /** The customer must exist in the Principal's company and branch scope; otherwise it does not exist for them (422). */
-async function requireCustomer(tx: TxClient, principal: Principal, customerId: string): Promise<{ branch_id: string | null }> {
-  const res = await tx.query<{ branch_id: string | null }>('SELECT branch_id FROM customers WHERE id = $1', [customerId]);
+async function requireCustomer(tx: TxClient, principal: Principal, customerId: string): Promise<CustomerForQuotation> {
+  const res = await tx.query<CustomerForQuotation>('SELECT branch_id, attn, phone, email FROM customers WHERE id = $1', [customerId]);
   const row = res.rows[0];
   if (!row || (!principal.allBranches && row.branch_id !== null && row.branch_id !== principal.branchId)) {
     throw new AppError('VALIDATION_ERROR', 'Customer not found', { customerId: 'not_found' });
@@ -367,7 +371,9 @@ export function quotationsRouter(): Router {
     }
     if (query.q) {
       params.push(likePattern(query.q));
-      where.push(`(opportunity ILIKE $${params.length} ESCAPE '\\' OR quotation_no ILIKE $${params.length} ESCAPE '\\')`);
+      const p = `$${params.length}`;
+      where.push(`(quotation_no ILIKE ${p} ESCAPE '\\' OR contact_name ILIKE ${p} ESCAPE '\\'
+        OR EXISTS (SELECT 1 FROM customers c WHERE c.id = quotations.customer_id AND c.name ILIKE ${p} ESCAPE '\\'))`);
     }
     const clause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const body = await withTransaction(principal.orgId, async (tx) => {
@@ -427,6 +433,18 @@ export function quotationsRouter(): Router {
     const result = await withTransaction(principal.orgId, (tx) =>
       runIdempotent(tx, principal.orgId, 'quotations.create', ctx, async () => {
         const customer = await requireCustomer(tx, principal, input.customerId);
+        // POC details: what the user entered, otherwise the customer's contact person, phone and email.
+        const blank = (v: string | null | undefined): v is null | undefined => v === undefined || v === null || v.trim() === '';
+        const contactName = blank(input.contactName) ? customer.attn : input.contactName;
+        const contactPhone = blank(input.contactPhone) ? customer.phone : input.contactPhone;
+        const email = blank(input.email) ? (customer.email?.toLowerCase() ?? null) : input.email;
+        if (blank(contactName) || blank(contactPhone) || blank(email)) {
+          const fieldErrors: Record<string, string> = {};
+          if (blank(contactName)) fieldErrors.contactName = 'required';
+          if (blank(contactPhone)) fieldErrors.contactPhone = 'required';
+          if (blank(email)) fieldErrors.email = 'required';
+          throw new AppError('VALIDATION_ERROR', 'POC contact name, POC contact phone and POC email are required', fieldErrors);
+        }
         const branchId = input.branchId === undefined ? customer.branch_id : input.branchId;
         assertWritableBranch(principal, 'quotations.write', branchId);
         await assertActiveBranch(tx, branchId);
@@ -440,16 +458,16 @@ export function quotationsRouter(): Router {
         }
         const number = await allocateNumber(tx, principal.orgId, 'QUOTATION');
         const ins = await tx.query<QuotationRow>(
-          `INSERT INTO quotations (org_id, branch_id, customer_id, quotation_no, opportunity, email, crm_ha_reference, amount,
+          `INSERT INTO quotations (org_id, branch_id, customer_id, quotation_no, email, crm_ha_reference, amount,
                                    currency_code, phase, sales_user_id, valid_until, notes, custom_attributes, created_by, updated_by,
                                    probability, priority, contact_name, contact_phone, expected_closing, source, referred_by, tags)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'AWAITING', $10, $11, $12, $13::jsonb, $14, $14,
-                   $15, $16, $17, $18, $19, $20, $21, $22)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'AWAITING', $9, $10, $11, $12::jsonb, $13, $13,
+                   $14, $15, $16, $17, $18, $19, $20, $21)
            RETURNING ${COLUMNS}`,
           [
-            principal.orgId, branchId, input.customerId, number, input.opportunity, input.email ?? null, input.crmHaReference ?? null,
+            principal.orgId, branchId, input.customerId, number, email, input.crmHaReference ?? null,
             input.amount, currency, salesUserId, input.validUntil ?? null, input.notes ?? null, JSON.stringify(attrs), principal.userId,
-            input.probability ?? null, input.priority ?? 0, input.contactName ?? null, input.contactPhone ?? null,
+            input.probability ?? null, input.priority ?? 0, contactName, contactPhone,
             input.expectedClosing ?? null, input.source ?? null, input.referredBy ?? null, input.tags ?? [],
           ],
         );
@@ -487,6 +505,14 @@ export function quotationsRouter(): Router {
     const patch = updateSchema.parse(req.body ?? {});
     if (Object.keys(patch).length === 0) {
       throw new AppError('VALIDATION_ERROR', 'No fields to update', { body: 'empty' });
+    }
+    // POC contact name, phone and email can be changed but not cleared (older quotations without them are kept as they are).
+    const cleared = (['contactName', 'contactPhone', 'email'] as const).filter(
+      (k) => k in patch && (patch[k] === null || (typeof patch[k] === 'string' && patch[k].trim() === '')),
+    );
+    if (cleared.length > 0) {
+      throw new AppError('VALIDATION_ERROR', 'POC contact name, POC contact phone and POC email are required',
+        Object.fromEntries(cleared.map((k) => [k, 'required'])));
     }
     const dto = await withTransaction(principal.orgId, async (tx) => {
       const before = quotationToDto(await loadQuotation(tx, principal, id, { lock: true, action: 'quotations.write' }));

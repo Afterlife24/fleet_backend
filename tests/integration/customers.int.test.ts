@@ -10,8 +10,11 @@ let other: Actor; // another company
 let reader: Actor; // finance: customers.read only (same company as admin)
 let plain: Actor; // driver: no customer permission at all (same company as admin)
 
-const base = { name: 'Acme Rentals', phone: '+971 4 111 1111', address: 'Dubai Industrial City' };
-const customer = (extra: object = {}) => ({ ...base, ...extra });
+const base = { name: 'Acme Rentals', attn: 'Mr KLM', phone: '+971 4 111 1111', address: 'Dubai Industrial City' };
+/** A valid customer; each one gets its own contact (POC) email and company email. */
+const customer = (extra: object = {}) => ({
+  ...base, email: `contact-${randomUUID().slice(0, 8)}@acme.test`, companyEmail: `info-${randomUUID().slice(0, 8)}@acme.test`, ...extra,
+});
 
 beforeAll(async () => {
   h = await createHarness();
@@ -28,17 +31,18 @@ afterAll(async () => {
 describe('create', () => {
   it('requires an Idempotency-Key, allocates a code, replays the same request and conflicts on a different body', async () => {
     const o = await h.actor('cust-idem', 'managing-director');
-    const noKey = await h.call(o, 'post', '/customers').send(customer());
+    const body = customer(); // the replay must send exactly the same body
+    const noKey = await h.call(o, 'post', '/customers').send(body);
     expect(noKey.status).toBe(422);
     expect(noKey.body.code).toBe('IDEMPOTENCY_KEY_REQUIRED');
 
     const key = randomUUID();
-    const first = await h.create(o, '/customers', customer(), key);
+    const first = await h.create(o, '/customers', body, key);
     expect(first.status).toBe(201);
     expect(first.body).toMatchObject({ status: 'ACTIVE', creditLimit: '0.000000', creditHold: false, rowVersion: 1, branchId: null });
     expect(first.body.customerCode).toMatch(/^CUS-\d{4}\d{4,}$/);
 
-    const replay = await h.create(o, '/customers', customer(), key);
+    const replay = await h.create(o, '/customers', body, key);
     expect(replay.status).toBe(201);
     expect(replay.body.id).toBe(first.body.id);
     expect(await h.sql(o, 'SELECT 1 FROM customers')).toHaveLength(1);
@@ -52,23 +56,18 @@ describe('create', () => {
     expect((await h.audit(o, 'customer.created')).length).toBe(2);
   });
 
-  it('accepts an explicit unique code, skips it when allocating, and rejects duplicate codes with a field error (409)', async () => {
+  it('always allocates the code (a client code is refused) and rejects duplicate fleet log codes (409)', async () => {
     const o = await h.actor('cust-codes', 'managing-director');
     const year = new Date().getUTCFullYear();
-    const next = `CUS-${year}0001`; // what the allocator would hand out first
-    const explicit = await h.create(o, '/customers', customer({ customerCode: next, fleetLogCode: 'FL-1' }));
-    expect(explicit.status).toBe(201);
-    expect(explicit.body.customerCode).toBe(next);
-
+    const first = await h.create(o, '/customers', customer({ fleetLogCode: 'FL-1' }));
+    expect(first.status).toBe(201);
+    expect(first.body.customerCode).toBe(`CUS-${year}0001`);
     const allocated = await h.create(o, '/customers', customer({ name: 'Gets next free code' }));
-    expect(allocated.status).toBe(201);
     expect(allocated.body.customerCode).toBe(`CUS-${year}0002`);
-
-    const dupCode = await h.create(o, '/customers', customer({ customerCode: next }));
-    expect(dupCode.status).toBe(409);
-    expect(dupCode.body.code).toBe('DUPLICATE');
-    expect(dupCode.body.fieldErrors.customerCode).toBe('duplicate');
-
+    // The customer code is never typed: sending one is an unknown field.
+    const typed = await h.create(o, '/customers', customer({ customerCode: 'MY-CODE' }));
+    expect(typed.status).toBe(422);
+    expect(typed.body.code).toBe('VALIDATION_ERROR');
     const dupLog = await h.create(o, '/customers', customer({ fleetLogCode: 'FL-1' }));
     expect(dupLog.status).toBe(409);
     expect(dupLog.body.fieldErrors.fleetLogCode).toBe('duplicate');
@@ -76,7 +75,30 @@ describe('create', () => {
     // Null fleet log codes never collide, and another company may reuse both codes.
     expect((await h.create(o, '/customers', customer({ name: 'No log code A' }))).status).toBe(201);
     expect((await h.create(o, '/customers', customer({ name: 'No log code B' }))).status).toBe(201);
-    expect((await h.create(other, '/customers', customer({ customerCode: next, fleetLogCode: 'FL-1' }))).status).toBe(201);
+    // Another company may reuse the same fleet log code.
+    expect((await h.create(other, '/customers', customer({ fleetLogCode: 'FL-1' }))).status).toBe(201);
+  });
+
+  it('requires a company name and email and a point of contact (name, phone, email); they cannot be cleared later', async () => {
+    const o = await h.actor('cust-contact', 'managing-director');
+    for (const [label, missing] of [
+      ['no company name', { name: '' }], ['no contact name', { attn: '  ' }], ['no contact phone', { phone: '' }],
+      ['no email', { email: undefined }], ['blank email', { email: '' }], ['bad email', { email: 'nope' }],
+      ['no company email', { companyEmail: undefined }], ['blank company email', { companyEmail: '' }], ['bad company email', { companyEmail: 'x@' }],
+    ] as const) {
+      const body = customer(missing) as Record<string, unknown>;
+      for (const k of ['email', 'companyEmail'] as const) if (k in missing && (missing as Record<string, unknown>)[k] === undefined) delete body[k];
+      const res = await h.create(o, '/customers', body);
+      expect(res.status, label).toBe(422);
+    }
+    expect(await h.sql(o, 'SELECT 1 FROM customers')).toHaveLength(0);
+    const ok = (await h.create(o, '/customers', customer({ email: '  Accounts@ACME.test ', companyEmail: ' INFO@Acme.TEST ' }))).body;
+    expect(ok).toMatchObject({ attn: 'Mr KLM', email: 'accounts@acme.test', companyEmail: 'info@acme.test' });
+    for (const clear of [{ email: null }, { attn: null }, { attn: '' }, { companyEmail: null }, { companyEmail: '' }]) {
+      expect((await h.change(o, 'patch', `/customers/${ok.id}`, ok.rowVersion, clear)).status, JSON.stringify(clear)).toBe(422);
+    }
+    const renamed = await h.change(o, 'patch', `/customers/${ok.id}`, ok.rowVersion, { attn: 'Ms NOP', email: 'nop@acme.test', companyEmail: 'hello@acme.test' });
+    expect(renamed.body).toMatchObject({ attn: 'Ms NOP', email: 'nop@acme.test', companyEmail: 'hello@acme.test' });
   });
 
   it('accepts exactly the four statuses and rejects other values or unknown fields (422)', async () => {
@@ -157,8 +179,8 @@ describe('update and archive', () => {
     const created = (await h.create(o, '/customers', customer())).body;
     await h.sql(
       o,
-      `INSERT INTO quotations (org_id, customer_id, quotation_no, opportunity, amount, currency_code)
-       VALUES ($1, $2, 'Q-1', 'Boom lift hire', 1000, 'AED')`,
+      `INSERT INTO quotations (org_id, customer_id, quotation_no, amount, currency_code)
+       VALUES ($1, $2, 'Q-1', 1000, 'AED')`,
       [o.orgId, created.id],
     );
     // The database refuses a hard delete of a referenced customer.
@@ -188,7 +210,7 @@ describe('list filters', () => {
     await mk('Beta Cranes', { branchId: branch2, status: 'SUSPENDED' });
     await mk('100% Lifts');
     await mk('Gamma_Lifts');
-    await mk('Delta Hire', { customerCode: 'ZED-9' });
+    const delta = (await mk('Delta Hire')).body;
 
     const all = await h.call(o, 'get', '/customers?pageSize=2&sort=name');
     expect(all.body).toMatchObject({ page: 1, pageSize: 2, total: 5 });
@@ -203,7 +225,7 @@ describe('list filters', () => {
 
     const byName = await h.call(o, 'get', '/customers?q=cranes');
     expect(byName.body.total).toBe(2);
-    expect((await h.call(o, 'get', '/customers?q=zed-9')).body.items[0].name).toBe('Delta Hire');
+    expect((await h.call(o, 'get', `/customers?q=${encodeURIComponent(delta.customerCode.toLowerCase())}`)).body.items[0].name).toBe('Delta Hire');
     // LIKE wildcards in the search text are literal, and injection text is just text.
     expect((await h.call(o, 'get', `/customers?q=${encodeURIComponent('100%')}`)).body.total).toBe(1);
     expect((await h.call(o, 'get', `/customers?q=${encodeURIComponent('%')}`)).body.total).toBe(1);
@@ -245,13 +267,13 @@ describe('branch scope', () => {
 
 describe('tenant isolation and permissions (T18)', () => {
   it('another company\'s customer is 404 on read, update and archive and never appears in lists, search or filters', async () => {
-    const theirs = (await h.create(other, '/customers', customer({ name: 'Foreign Co', customerCode: 'FOREIGN-1' }))).body;
+    const theirs = (await h.create(other, '/customers', customer({ name: 'Foreign Co' }))).body;
     expect((await h.call(admin, 'get', `/customers/${theirs.id}`)).status).toBe(404);
     expect((await h.change(admin, 'patch', `/customers/${theirs.id}`, 1, { name: 'Hijack' })).status).toBe(404);
     expect((await h.change(admin, 'delete', `/customers/${theirs.id}`, 1)).status).toBe(404);
     expect((await h.call(admin, 'get', '/customers/not-a-uuid')).status).toBe(404);
     expect((await h.call(admin, 'get', `/customers/${randomUUID()}`)).status).toBe(404);
-    for (const path of ['/customers', '/customers?q=Foreign', '/customers?q=FOREIGN-1', `/customers?branchId=${other.branchId}`, '/customers?status=ACTIVE']) {
+    for (const path of ['/customers', '/customers?q=Foreign', `/customers?q=${encodeURIComponent(theirs.customerCode)}`, `/customers?branchId=${other.branchId}`, '/customers?status=ACTIVE']) {
       const res = await h.call(admin, 'get', path);
       expect(res.status).toBe(200);
       expect(res.body.items.map((c: { id: string }) => c.id)).not.toContain(theirs.id);

@@ -16,7 +16,7 @@ const next = (): number => (seq += 1);
 const models = new Map<string, string>();
 
 /** One machine model per company, created on first use. */
-async function modelFor(h: Harness, a: Actor): Promise<string> {
+export async function modelFor(h: Harness, a: Actor): Promise<string> {
   const cached = models.get(a.orgId);
   if (cached) return cached;
   const res = await h.create(a, '/machine-models', { make: 'JLG', model: `600S-${next()}`, category: 'Boom Lift' });

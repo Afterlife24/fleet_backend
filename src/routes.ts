@@ -21,6 +21,7 @@ import { transportRouter } from './modules/transport/index.js';
 import { collectionRouter } from './modules/collection/index.js';
 import { documentsRouter } from './modules/documents/index.js';
 import { gateRouter } from './modules/gate/index.js';
+import { signupRouter } from './modules/signup/index.js';
 
 export interface RouteDeps {
   dbProbe: () => Promise<void>;
@@ -37,6 +38,8 @@ export function createApiRouter(deps: RouteDeps): Router {
   // Public routes.
   router.use(healthRouter(deps.dbProbe));
   if (deps.auth) router.use(deps.auth.publicRouter);
+  // Self sign-up: verifies the new login's token itself, because the user record does not exist yet.
+  if (deps.auth) router.use(signupRouter(deps.auth));
 
   // Everything below requires a verified credential.
   router.use(deps.auth ? deps.auth.middleware : rejectAllMiddleware);

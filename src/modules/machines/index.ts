@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { Principal } from '../../auth/principal.js';
 import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
+import { certificateSchema, insertLicense } from '../licenses/index.js';
 import { recordAudit } from '../shared/audit.js';
 import { assertActiveBranch, assertInScope, assertWritableBranch, branchScopeClause, loadFieldDefs } from '../shared/branchScope.js';
 import { validateCustomAttributes } from '../shared/customAttributes.js';
@@ -288,6 +289,8 @@ const machineCreateSchema = z
     tpcExpiresOn: machineFields.tpcExpiresOn.optional(),
     tpcSupplier: machineFields.tpcSupplier.optional(),
     customAttributes: machineFields.customAttributes.optional(),
+    /** Optional TPC certificate saved as the fleet's first Third Party License in the same transaction. */
+    tpcCertificate: certificateSchema.optional(),
   })
   .strict();
 
@@ -531,8 +534,12 @@ export function machinesRouter(): Router {
 
   router.post('/machines', requireAction('machines.write'), idempotencyMiddleware({ required: true }), async (req, res) => {
     const principal = principalWith(req, 'machines.write');
-    const input = machineCreateSchema.parse(req.body ?? {});
+    const { tpcCertificate: cert, ...input } = machineCreateSchema.parse(req.body ?? {});
     assertNotReserved(input.operationalStatus);
+    // With a certificate the fleet's TPC expiry is the certificate's expiry date; a different explicit date is a mistake.
+    if (cert && input.tpcExpiresOn != null && input.tpcExpiresOn !== cert.expiresOn) {
+      throw new AppError('VALIDATION_ERROR', 'TPC expiry must match the certificate expiry date', { tpcExpiresOn: 'mismatch_certificate' });
+    }
     const ctx = getIdempotency(res);
     let result;
     try {
@@ -561,16 +568,19 @@ export function machinesRouter(): Router {
               input.tpcExpiresOn ?? null, input.tpcSupplier ?? null, JSON.stringify(attrs), principal.userId,
             ],
           );
-          const dto = machineToDto(await loadMachine(tx, principal, ins.rows[0].id, false));
+          const created = machineToDto(await loadMachine(tx, principal, ins.rows[0].id, false));
           await recordAudit(tx, principal.orgId, {
             actorUserId: principal.userId,
             action: 'machine.created',
             entityType: 'machine',
-            entityId: dto.id,
+            entityId: created.id,
             correlationId: req.correlationId,
-            after: dto,
+            after: created,
           });
-          return { status: 201, body: dto };
+          if (!cert) return { status: 201, body: created };
+          // A bad or unscanned file rolls back the machine too, so the user can fix it and retry the same form.
+          await insertLicense(tx, principal, created.id, cert, req.correlationId, { missingFile: 'validation', fileField: 'tpcCertificate.fileId' });
+          return { status: 201, body: machineToDto(await loadMachine(tx, principal, created.id, false)) };
         }),
       );
     } catch (err) {

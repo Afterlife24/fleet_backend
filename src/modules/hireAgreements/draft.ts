@@ -15,14 +15,17 @@ export interface AgreementSnapshots {
 /** Lessor (company) and hirer (customer) identity fields shown on the agreement, frozen when they are taken. */
 export async function agreementSnapshots(tx: TxClient, orgId: string, customerId: string): Promise<AgreementSnapshots> {
   const org = await tx.query<{
-    name: string; address: string; tax_registration_no: string | null; trade_license: string | null;
-    phone: string | null; email: string | null; vat_rate: string;
-  }>('SELECT name, address, tax_registration_no, trade_license, phone, email, vat_rate FROM organizations WHERE id = $1', [orgId]);
+    name: string; address: string; city: string | null; country_code: string | null; tax_registration_no: string | null;
+    trade_license: string | null; phone: string | null; email: string | null; vat_rate: string;
+  }>(
+    'SELECT name, address, city, country_code, tax_registration_no, trade_license, phone, email, vat_rate FROM organizations WHERE id = $1',
+    [orgId],
+  );
   const cust = await tx.query<{
     customer_code: string; name: string; address: string; billing_address: string | null; tax_registration_no: string | null;
-    attn: string | null; email: string | null; phone: string;
+    attn: string | null; email: string | null; company_email: string | null; phone: string;
   }>(
-    'SELECT customer_code, name, address, billing_address, tax_registration_no, attn, email, phone FROM customers WHERE id = $1',
+    'SELECT customer_code, name, address, billing_address, tax_registration_no, attn, email, company_email, phone FROM customers WHERE id = $1',
     [customerId],
   );
   const o = org.rows[0];
@@ -30,12 +33,13 @@ export async function agreementSnapshots(tx: TxClient, orgId: string, customerId
   if (!o || !c) throw new AppError('INTERNAL_ERROR', 'Agreement parties could not be read');
   return {
     issuerSnapshot: {
-      name: o.name, address: o.address, taxRegistrationNo: o.tax_registration_no, tradeLicense: o.trade_license,
+      name: o.name, address: o.address, city: o.city, countryCode: o.country_code,
+      taxRegistrationNo: o.tax_registration_no, tradeLicense: o.trade_license,
       attention: null, email: o.email, contact: o.phone,
     },
     customerSnapshot: {
       customerCode: c.customer_code, name: c.name, address: c.address, billingAddress: c.billing_address,
-      taxRegistrationNo: c.tax_registration_no, attention: c.attn, email: c.email, contact: c.phone,
+      taxRegistrationNo: c.tax_registration_no, attention: c.attn, email: c.company_email ?? c.email, contact: c.phone,
     },
     vatRate: o.vat_rate,
   };

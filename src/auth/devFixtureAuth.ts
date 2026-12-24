@@ -1,11 +1,15 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { SignJWT } from 'jose';
+import { z } from 'zod';
 import type pg from 'pg';
 import { ConfigError, isLoopbackHost, type ServerConfig } from '../config.js';
 import { AppError } from '../errors.js';
 import { resolvePrincipal } from './middleware.js';
-import { createDevCredentialStore } from './devCredentials.js';
+import { addDevCredential, createDevCredentialStore, normalizeEmail } from './devCredentials.js';
+import { passwordSchema } from './passwordPolicy.js';
+
+const devSignupSchema = z.object({ email: z.email().max(254), password: passwordSchema }).strict();
 import { createJoseVerifier, type TokenVerifier } from './oidcAdapter.js';
 
 export const DEV_ISSUER = 'fleet-dev-fixture';
@@ -149,6 +153,26 @@ export function createDevFixture(
       user: { id: principal.userId, displayName: principal.displayName, authMode: 'development-fixture' },
     });
   });
+  // Local self sign-up (development only): creates a demo login and returns a dev token for it, which the
+  // sign-up page sends to POST /signup/complete to create the company. Mirrors Cognito SignUp in production.
+  router.post('/dev/signup', async (req: Request, res: Response) => {
+    const input = devSignupSchema.parse(req.body ?? {});
+    const file = config.auth.devCredentialsFile;
+    if (!file) throw new AppError('SERVICE_UNAVAILABLE', 'Local sign-up is not configured');
+    // Same email and password as an earlier, unfinished sign-up: resume it (Cognito behaves the same way).
+    let newUserId = credentials.verify(input.email, input.password);
+    if (!newUserId) {
+      newUserId = randomUUID();
+      try {
+        addDevCredential(file, input.email, newUserId, input.password);
+      } catch {
+        throw new AppError('DUPLICATE', 'An account with this email already exists', { email: 'duplicate' });
+      }
+    }
+    const expiresAt = Math.floor(Date.now() / 1000) + DEV_TOKEN_TTL_SECONDS;
+    res.status(201).json({ token: await sign(devFixtureSubject(newUserId), DEV_AUDIENCE, expiresAt), email: normalizeEmail(input.email) });
+  });
+
   router.post('/dev/session/logout', (_req: Request, res: Response) => {
     setLoginCookie(res, '', 0);
     res.status(204).end();

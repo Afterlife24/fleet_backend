@@ -1,9 +1,17 @@
 import { createRemoteJWKSet, errors, jwtVerify, type JWTVerifyGetKey } from 'jose';
 import { AppError } from '../errors.js';
 
+export interface VerifiedToken {
+  subject: string;
+  /** The `email` claim, when the token carries one (Cognito id tokens do; dev-fixture tokens do not). */
+  email?: string;
+  /** The `email_verified` claim: true only when the identity provider confirmed the address. */
+  emailVerified?: boolean;
+}
+
 export interface TokenVerifier {
-  /** Resolves to the verified provider subject or throws AppError (401, or 503 when keys are unreachable). */
-  verify(token: string): Promise<{ subject: string }>;
+  /** Resolves to the verified provider subject (and email claims) or throws AppError (401, or 503 when keys are unreachable). */
+  verify(token: string): Promise<VerifiedToken>;
 }
 
 export interface JoseVerifierOptions {
@@ -37,7 +45,13 @@ export function createJoseVerifier(opts: JoseVerifierOptions): TokenVerifier {
             ? await jwtVerify(token, opts.key, verifyOptions)
             : await jwtVerify(token, opts.key, verifyOptions);
         if (typeof payload.sub !== 'string' || payload.sub.trim() === '') throw unauthenticated();
-        return { subject: payload.sub };
+        const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined;
+        const verified = payload.email_verified;
+        return {
+          subject: payload.sub,
+          ...(email ? { email } : {}),
+          ...(verified === true || verified === 'true' ? { emailVerified: true } : {}),
+        };
       } catch (err) {
         if (err instanceof AppError) throw err;
         if (err instanceof errors.JWKSTimeout) {

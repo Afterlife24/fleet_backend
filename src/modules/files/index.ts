@@ -14,6 +14,7 @@ import {
 import type { VerificationAdapter, VerificationResult } from '../../storage/verificationAdapter.js';
 import { recordAudit } from '../shared/audit.js';
 import { OWNER_COLUMN, OWNER_KINDS, resolveOwner, type OwnerKind } from '../documents/owners.js';
+import { ownRecordsOnly } from '../quotations/index.js';
 
 export interface FilesDeps {
   storage: FileStorage;
@@ -90,7 +91,8 @@ type OwnerCheck = { kind: OwnerKind; id: string; action: Parameters<typeof resol
 
 /**
  * Files attached to documents or evidence are readable only by users who can see one of the owner records
- * (company via RLS, branch scope, own-records). LPO and machine-document files keep their module's checks.
+ * (company via RLS, branch scope, own-records). An LPO file is readable by whoever may see the LPO (lpos.read in the
+ * quotation's branch scope, own quotations for own-records roles). Machine-document files keep their module's checks.
  * A file attached to nothing yet is readable only by its uploader.
  */
 async function assertCanDownload(principal: Principal, fileId: string): Promise<void> {
@@ -103,7 +105,7 @@ async function assertCanDownload(principal: Principal, fileId: string): Promise<
        UNION ALL SELECT 'inspection', e.inspection_id::text FROM evidence_attachments e WHERE e.file_id = $1 AND e.inspection_id IS NOT NULL
        UNION ALL SELECT 'inspection_result', e.inspection_result_id::text FROM evidence_attachments e WHERE e.file_id = $1 AND e.inspection_result_id IS NOT NULL
        UNION ALL SELECT 'gate_pass', e.gate_pass_id::text FROM evidence_attachments e WHERE e.file_id = $1 AND e.gate_pass_id IS NOT NULL
-       UNION ALL SELECT 'other', l.id::text FROM customer_lpos l WHERE l.file_id = $1
+       UNION ALL SELECT 'lpo', l.id::text FROM customer_lpos l WHERE l.file_id = $1
        UNION ALL SELECT 'other', m.id::text FROM machine_documents m WHERE m.file_id = $1
        UNION ALL SELECT 'license', lc.machine_id::text FROM licenses lc WHERE lc.file_id = $1`,
       [fileId],
@@ -114,12 +116,23 @@ async function assertCanDownload(principal: Principal, fileId: string): Promise<
       return;
     }
     if (links.rows.some((l) => l.kind === 'other')) return;
+    for (const l of links.rows.filter((r) => r.kind === 'lpo')) {
+      const q = await tx.query<{ branch_id: string | null; sales_user_id: string | null }>(
+        `SELECT q.branch_id, q.sales_user_id FROM customer_lpos lp JOIN quotations q ON q.org_id = lp.org_id AND q.id = lp.quotation_id
+          WHERE lp.id = $1`,
+        [l.owner_id],
+      );
+      const row = q.rows[0];
+      if (!row || authorize(principal, 'lpos.read', { orgId: principal.orgId, branchId: row.branch_id }) !== 'allow') continue;
+      if (ownRecordsOnly(principal) && row.sales_user_id !== principal.userId) continue;
+      return;
+    }
     // A license file is readable by whoever may see the fleet (machines.read in the fleet's branch scope).
     for (const l of links.rows.filter((r) => r.kind === 'license')) {
       const m = await tx.query<{ branch_id: string }>('SELECT branch_id FROM machines WHERE id = $1', [l.owner_id]);
       if (m.rows[0] && authorize(principal, 'machines.read', { orgId: principal.orgId, branchId: m.rows[0].branch_id }) === 'allow') return;
     }
-    if (links.rows.every((l) => l.kind === 'license')) throw new AppError('NOT_FOUND', 'File not found');
+    if (links.rows.every((l) => l.kind === 'license' || l.kind === 'lpo')) throw new AppError('NOT_FOUND', 'File not found');
     const checks: OwnerCheck[] = [];
     for (const l of links.rows) {
       if (l.kind === 'doc') {

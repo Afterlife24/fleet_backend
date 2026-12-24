@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createHarness, type Actor, type Harness } from './apiHarness.js';
 import { insertFile } from './crmFixtures.js';
-import { newMachine, pdfBytes } from './rentalFixtures.js';
+import { modelFor, newMachine, pdfBytes } from './rentalFixtures.js';
 
 let h: Harness;
 let admin: Actor; // managing-director
@@ -101,5 +101,61 @@ describe('third party licenses', () => {
     expect((await h.download(other, fileId)).status).toBe(404);
     const otherFile = await upload(other);
     expect((await createLicense(other, { machineId: m.id, tpcId: 'TPC-Y', expiresOn: '2027-01-01', fileId: otherFile })).status).toBe(422);
+  });
+});
+
+// Task 3: the TPC certificate can be uploaded while creating the fleet, in the same transaction as the machine.
+describe('fleet created with its TPC certificate', () => {
+  let n = 0;
+  const machineBody = async (extra: object = {}) => {
+    n += 1;
+    const tag = `${Date.now()}-${n}`;
+    return {
+      branchId: admin.branchId, modelId: await modelFor(h, admin), assetNo: `TC-A-${tag}`, fleetNo: `TC-F-${tag}`,
+      serialNo: `TC-S-${tag}`, currentLocation: 'Main yard', ...extra,
+    };
+  };
+  it('creates the machine and its license together; the fleet TPC expiry is the certificate expiry', async () => {
+    const fileId = await upload();
+    const body = await machineBody({ tpcCertificate: { tpcId: ' TPC-NEW-1 ', expiresOn: '2027-09-30', fileId } });
+    const res = await h.create(admin, '/machines', body);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body.tpcExpiresOn).toBe('2027-09-30');
+    const list = await h.call(admin, 'get', `/licenses?machineId=${res.body.id}`);
+    expect(list.body.items).toHaveLength(1);
+    expect(list.body.items[0]).toMatchObject({ tpcId: 'TPC-NEW-1', expiresOn: '2027-09-30', fileId, fleetNo: body.fleetNo });
+    expect((await h.audit(admin, 'license.created')).some((a) => a.after_data?.machineId === res.body.id)).toBe(true);
+    // The response carries the row version after the expiry update, so an edit right away is not stale.
+    expect((await h.call(admin, 'get', `/machines/${res.body.id}`)).body.rowVersion).toBe(res.body.rowVersion);
+  });
+  it('accepts a matching tpcExpiresOn and refuses a different one', async () => {
+    const fileId = await upload();
+    const same = await h.create(admin, '/machines', await machineBody({ tpcExpiresOn: '2027-03-01', tpcCertificate: { tpcId: 'TPC-M', expiresOn: '2027-03-01', fileId } }));
+    expect(same.status, JSON.stringify(same.body)).toBe(201);
+    const diff = await h.create(admin, '/machines', await machineBody({ tpcExpiresOn: '2027-03-02', tpcCertificate: { tpcId: 'TPC-M', expiresOn: '2027-03-01', fileId: await upload() } }));
+    expect(diff.status).toBe(422);
+    expect(diff.body.fieldErrors.tpcExpiresOn).toBe('mismatch_certificate');
+  });
+  it('creates nothing when the certificate is invalid', async () => {
+    const pending = await insertFile(h, admin, { storage: 'Verified', scan: 'Pending' });
+    const cases: Array<[object, number, string?]> = [
+      [{ tpcId: '', expiresOn: '2027-01-01', fileId: await upload() }, 422],
+      [{ tpcId: 'TPC-1', expiresOn: '2027-02-30', fileId: await upload() }, 422],
+      [{ tpcId: 'TPC-1', expiresOn: '2027-01-01' }, 422],
+      [{ tpcId: 'TPC-1', expiresOn: '2027-01-01', fileId: randomUUID() }, 422, 'VALIDATION_ERROR'],
+      [{ tpcId: 'TPC-1', expiresOn: '2027-01-01', fileId: pending }, 422, 'FILE_INVALID'],
+      [{ tpcId: 'TPC-1', expiresOn: '2027-01-01', fileId: await upload(other) }, 422, 'VALIDATION_ERROR'],
+    ];
+    for (const [cert, status, code] of cases) {
+      const body = await machineBody({ tpcCertificate: cert });
+      const res = await h.create(admin, '/machines', body);
+      expect(res.status, JSON.stringify(cert)).toBe(status);
+      if (code) expect(res.body.code).toBe(code);
+      expect(await h.sql(admin, 'SELECT 1 FROM machines WHERE fleet_no = $1', [body.fleetNo])).toHaveLength(0);
+    }
+  });
+  it('needs machines.write', async () => {
+    const res = await h.create(finance, '/machines', await machineBody({ tpcCertificate: { tpcId: 'TPC-1', expiresOn: '2027-01-01', fileId: await upload() } }));
+    expect(res.status).toBe(403);
   });
 });

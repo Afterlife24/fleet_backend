@@ -30,6 +30,7 @@ type CustomerRow = {
   tax_registration_no: string | null;
   attn: string | null;
   email: string | null;
+  company_email: string | null;
   phone: string;
   address: string;
   billing_address: string | null;
@@ -52,8 +53,11 @@ export interface CustomerDto {
   fleetLogCode: string | null;
   name: string;
   taxRegistrationNo: string | null;
+  /** Point of contact (POC): name, email and phone (`phone`). Defaults of the POC on new quotations. */
   attn: string | null;
   email: string | null;
+  /** The company's own email (required for new customers), printed as the hirer email on agreements and invoices. */
+  companyEmail: string | null;
   phone: string;
   address: string;
   billingAddress: string | null;
@@ -70,7 +74,7 @@ export interface CustomerDto {
   rowVersion: number;
 }
 
-const COLUMNS = `id, customer_code, fleet_log_code, name, tax_registration_no, attn, email, phone, address, billing_address,
+const COLUMNS = `id, customer_code, fleet_log_code, name, tax_registration_no, attn, email, company_email, phone, address, billing_address,
   credit_limit, credit_hold, status, branch_id, ani_ravali_active, crm_ha_reference, notes, custom_attributes,
   created_at, updated_at, row_version`;
 
@@ -83,6 +87,7 @@ export function customerToDto(r: CustomerRow): CustomerDto {
     taxRegistrationNo: r.tax_registration_no,
     attn: r.attn,
     email: r.email,
+    companyEmail: r.company_email,
     phone: r.phone,
     address: r.address,
     billingAddress: r.billing_address,
@@ -107,6 +112,7 @@ const fields = {
   taxRegistrationNo: nullableText(100),
   attn: nullableText(200),
   email: z.union([z.string().trim().toLowerCase().pipe(z.email().max(254)), z.null()]),
+  companyEmail: z.union([z.string().trim().toLowerCase().pipe(z.email().max(254)), z.null()]),
   phone: text(50),
   address: text(500),
   billingAddress: nullableText(500),
@@ -120,14 +126,19 @@ const fields = {
   customAttributes: z.record(z.string(), z.unknown()),
 };
 
+// Every customer needs a company name, a company email and a point of contact (name, phone and email). The customer
+// code is always allocated by the server (CUS-<year><n>); a code sent by the client is refused.
+const requiredEmail = z.string().trim().toLowerCase().pipe(z.email().max(254));
+const contactName = text(200);
+
 const createSchema = z
   .object({
-    customerCode: fields.customerCode.optional(),
     fleetLogCode: fields.fleetLogCode.optional(),
     name: fields.name,
     taxRegistrationNo: fields.taxRegistrationNo.optional(),
-    attn: fields.attn.optional(),
-    email: fields.email.optional(),
+    attn: contactName,
+    email: requiredEmail,
+    companyEmail: requiredEmail,
     phone: fields.phone,
     address: fields.address,
     billingAddress: fields.billingAddress.optional(),
@@ -142,8 +153,10 @@ const createSchema = z
   })
   .strict();
 
+// The contact person and the two emails can be changed but not cleared. Older customers created before they were
+// required keep working; the form asks for them the next time the customer is edited.
 const updateSchema = z
-  .object({ ...fields, customerCode: fields.customerCode })
+  .object({ ...fields, customerCode: fields.customerCode, attn: contactName, email: requiredEmail, companyEmail: requiredEmail })
   .partial()
   .strict();
 
@@ -164,6 +177,7 @@ const COLUMN_BY_FIELD: Record<string, string> = {
   taxRegistrationNo: 'tax_registration_no',
   attn: 'attn',
   email: 'email',
+  companyEmail: 'company_email',
   phone: 'phone',
   address: 'address',
   billingAddress: 'billing_address',
@@ -253,16 +267,16 @@ export function customersRouter(): Router {
           assertWritableBranch(principal, 'customers.write', input.branchId ?? null);
           await assertActiveBranch(tx, input.branchId);
           const attrs = validateCustomAttributes(await loadFieldDefs(tx, CUSTOMER_ENTITY), input.customAttributes);
-          const code = input.customerCode ?? (await nextFreeCode(tx, principal.orgId));
+          const code = await nextFreeCode(tx, principal.orgId);
           const ins = await tx.query<CustomerRow>(
-            `INSERT INTO customers (org_id, customer_code, fleet_log_code, name, tax_registration_no, attn, email, phone, address,
-                                    billing_address, credit_limit, credit_hold, status, branch_id, ani_ravali_active,
+            `INSERT INTO customers (org_id, customer_code, fleet_log_code, name, tax_registration_no, attn, email, company_email, phone,
+                                    address, billing_address, credit_limit, credit_hold, status, branch_id, ani_ravali_active,
                                     crm_ha_reference, notes, custom_attributes, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19, $19)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $20)
              RETURNING ${COLUMNS}`,
             [
-              principal.orgId, code, input.fleetLogCode ?? null, input.name, input.taxRegistrationNo ?? null, input.attn ?? null,
-              input.email ?? null, input.phone, input.address, input.billingAddress ?? null, input.creditLimit ?? '0',
+              principal.orgId, code, input.fleetLogCode ?? null, input.name, input.taxRegistrationNo ?? null, input.attn,
+              input.email, input.companyEmail, input.phone, input.address, input.billingAddress ?? null, input.creditLimit ?? '0',
               input.creditHold ?? false, input.status ?? 'ACTIVE', input.branchId ?? null, input.aniRavaliActive ?? false,
               input.crmHaReference ?? null, input.notes ?? null, JSON.stringify(attrs), principal.userId,
             ],

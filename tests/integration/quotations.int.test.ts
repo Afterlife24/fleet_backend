@@ -26,7 +26,7 @@ afterAll(async () => {
 
 describe('create', () => {
   it('requires an Idempotency-Key, starts AWAITING, numbers it, writes the first history row and replays', async () => {
-    const body = { customerId, opportunity: 'Crane hire', amount: '2500.5', crmHaReference: 'HA-2026-00009' };
+    const body = { customerId, amount: '2500.5', crmHaReference: 'HA-2026-00009' };
     expect((await h.call(admin, 'post', '/quotations').send(body)).status).toBe(422);
 
     const key = randomUUID();
@@ -58,9 +58,9 @@ describe('create', () => {
       { amount: '-1' }, { amount: 'abc' }, { amount: '1e3' }, { amount: '' }, { currencyCode: 'aed' }, { currencyCode: 'AEDX' },
       { currencyCode: 'AE' }, { extra: 1 }, { customerId: 'nope' }, { validUntil: '2026-02-30' },
     ]) {
-      expect((await h.create(admin, '/quotations', { customerId, opportunity: 'x', amount: '1', ...bad })).status, JSON.stringify(bad)).toBe(422);
+      expect((await h.create(admin, '/quotations', { customerId, amount: '1', ...bad })).status, JSON.stringify(bad)).toBe(422);
     }
-    const ok = await h.create(admin, '/quotations', { customerId, opportunity: 'x', amount: 0, currencyCode: 'USD' });
+    const ok = await h.create(admin, '/quotations', { customerId, amount: 0, currencyCode: 'USD' });
     expect(ok.status).toBe(201);
     expect(ok.body).toMatchObject({ amount: '0.000000', currencyCode: 'USD' });
     expect((await h.change(admin, 'patch', `/quotations/${ok.body.id}`, 1, { amount: '-5' })).status).toBe(422);
@@ -70,7 +70,7 @@ describe('create', () => {
   it('gives distinct numbers to concurrent creates', async () => {
     const o = await h.actor('qt-concurrent', 'managing-director');
     const c = await newCustomer(h, o);
-    const results = await Promise.all(Array.from({ length: 8 }, () => h.create(o, '/quotations', { customerId: c.id, opportunity: 'x', amount: '1' })));
+    const results = await Promise.all(Array.from({ length: 8 }, () => h.create(o, '/quotations', { customerId: c.id, amount: '1' })));
     expect(results.map((r) => r.status)).toEqual(Array(8).fill(201));
     const numbers = results.map((r) => r.body.quotationNo as string);
     expect(new Set(numbers).size).toBe(8);
@@ -80,16 +80,16 @@ describe('create', () => {
 describe('update, list and filters', () => {
   it('updates with If-Match, rejects stale and missing versions and audits the change', async () => {
     const q = await newQuotation(h, admin, customerId);
-    expect((await h.call(admin, 'patch', `/quotations/${q.id}`).send({ opportunity: 'x' })).status).toBe(428);
-    const upd = await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { opportunity: 'Renamed', amount: '1234.5', notes: 'n' });
+    expect((await h.call(admin, 'patch', `/quotations/${q.id}`).send({ notes: 'x' })).status).toBe(428);
+    const upd = await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { contactName: 'Renamed POC', amount: '1234.5', notes: 'n' });
     expect(upd.status).toBe(200);
-    expect(upd.body).toMatchObject({ opportunity: 'Renamed', amount: '1234.500000', rowVersion: 2, phase: 'AWAITING' });
+    expect(upd.body).toMatchObject({ contactName: 'Renamed POC', amount: '1234.500000', rowVersion: 2, phase: 'AWAITING' });
     expect(upd.headers.etag).toBe('"2"');
     expect((await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { notes: 'stale' })).body.code).toBe('STALE_VERSION');
     // The phase is changed only through the phase endpoint.
     expect((await h.change(admin, 'patch', `/quotations/${q.id}`, 2, { phase: 'WON' })).status).toBe(422);
     const events = await h.audit(admin, 'quotation.updated');
-    expect(events.some((e) => (e.after_data as { opportunity?: string }).opportunity === 'Renamed')).toBe(true);
+    expect(events.some((e) => (e.after_data as { contactName?: string }).contactName === 'Renamed POC')).toBe(true);
   });
 
   it('filters by phase, customer, branch, sales user and number, and paginates', async () => {
@@ -97,9 +97,9 @@ describe('update, list and filters', () => {
     const branch2 = await h.addBranch(o, 'B2');
     const c1 = await newCustomer(h, o, 'One');
     const c2 = await newCustomer(h, o, 'Two');
-    const a = await newQuotation(h, o, c1.id, { opportunity: 'Alpha 100%', branchId: o.branchId });
-    const b = await newQuotation(h, o, c2.id, { opportunity: 'Beta', branchId: branch2 });
-    await newQuotation(h, o, c2.id, { opportunity: 'Gamma' });
+    const a = await newQuotation(h, o, c1.id, { contactName: 'Alpha 100%', branchId: o.branchId });
+    const b = await newQuotation(h, o, c2.id, { branchId: branch2 });
+    await newQuotation(h, o, c2.id);
     const t = await changePhase(h, o, b.id, 1, { toPhase: 'TENDER' });
     expect(t.status).toBe(200);
 
@@ -164,9 +164,9 @@ describe('CRM details (probability, priority, contact, expected closing, source,
     }
     const history = (await h.call(admin, 'get', `/quotations/${q.id}/history`)).body.items;
     expect(history[0]).toMatchObject({ toPhase: 'AWAITING', actorName: 'Test User' });
-    // Defaults for a quotation created without the details.
+    // Defaults for a quotation created without the details; the POC comes from the customer.
     const plain = (await h.call(admin, 'get', `/quotations/${(await newQuotation(h, admin, customerId)).id}`)).body;
-    expect(plain).toMatchObject({ probability: null, priority: 0, tags: [], source: null, contactName: null });
+    expect(plain).toMatchObject({ probability: null, priority: 0, tags: [], source: null, contactName: 'Contact Person', contactPhone: '+971 4 000 0000' });
   });
 });
 
@@ -194,10 +194,10 @@ describe('own-records restriction for sales roles', () => {
     const exec2 = await h.addUser(o, { roleCode: 'sales-executive', branchId: o.branchId, allBranches: true, sameRoleAs: exec1 });
     const manager = await h.addUser(o, { roleCode: 'sales-manager', branchId: o.branchId, allBranches: true });
     const c = await newCustomer(h, o);
-    const mine = await newQuotation(h, exec1, c.id, { opportunity: 'exec1 own' });
-    const theirs = await newQuotation(h, exec2, c.id, { opportunity: 'exec2 own' });
-    const assigned = await newQuotation(h, o, c.id, { opportunity: 'assigned by md', salesUserId: exec1.userId });
-    const unassigned = await newQuotation(h, o, c.id, { opportunity: 'md own' });
+    const mine = await newQuotation(h, exec1, c.id);
+    const theirs = await newQuotation(h, exec2, c.id);
+    const assigned = await newQuotation(h, o, c.id, { salesUserId: exec1.userId });
+    const unassigned = await newQuotation(h, o, c.id);
 
     const seen = async (a: Actor) => ((await h.call(a, 'get', '/quotations')).body.items as { id: string }[]).map((x) => x.id).sort();
     expect(await seen(exec1)).toEqual([mine.id, assigned.id].sort());
@@ -208,7 +208,7 @@ describe('own-records restriction for sales roles', () => {
     for (const id of [theirs.id, unassigned.id]) {
       expect((await h.call(exec1, 'get', `/quotations/${id}`)).status).toBe(404);
       expect((await h.call(exec1, 'get', `/quotations/${id}/history`)).status).toBe(404);
-      expect((await h.change(exec1, 'patch', `/quotations/${id}`, 1, { opportunity: 'hijack' })).status).toBe(404);
+      expect((await h.change(exec1, 'patch', `/quotations/${id}`, 1, { notes: 'hijack' })).status).toBe(404);
       expect((await changePhase(h, exec1, id, 1, { toPhase: 'TENDER' })).status).toBe(404);
     }
     expect((await h.call(exec1, 'get', `/quotations/${assigned.id}`)).status).toBe(200);
@@ -216,7 +216,7 @@ describe('own-records restriction for sales roles', () => {
     expect((await h.call(exec1, 'get', `/quotations?salesUserId=${exec2.userId}`)).body.items).toEqual([]);
 
     // A restricted role cannot assign records to someone else.
-    const give = await h.create(exec1, '/quotations', { customerId: c.id, opportunity: 'x', amount: '1', salesUserId: exec2.userId });
+    const give = await h.create(exec1, '/quotations', { customerId: c.id, amount: '1', salesUserId: exec2.userId });
     expect(give.status).toBe(403);
     expect((await h.change(exec1, 'patch', `/quotations/${mine.id}`, 2, { salesUserId: exec2.userId })).status).toBe(403);
     // A manager sees and edits everything.
@@ -236,7 +236,7 @@ describe('branch scope', () => {
     expect(ids).toEqual([mineQ.id]);
     expect((await h.call(scoped, 'get', `/quotations/${theirsQ.id}`)).status).toBe(404);
     expect((await changePhase(h, scoped, theirsQ.id, 1, { toPhase: 'TENDER' })).status).toBe(404);
-    const place = await h.create(scoped, '/quotations', { customerId: c.id, opportunity: 'x', amount: '1', branchId: branch2 });
+    const place = await h.create(scoped, '/quotations', { customerId: c.id, amount: '1', branchId: branch2 });
     expect(place.status).toBe(403);
   });
 });
@@ -244,14 +244,14 @@ describe('branch scope', () => {
 describe('tenant isolation and permissions (T18)', () => {
   it('rejects a customer of another organization and hides another company\'s quotations', async () => {
     const foreignCustomer = await newCustomer(h, other);
-    const res = await h.create(admin, '/quotations', { customerId: foreignCustomer.id, opportunity: 'x', amount: '1' });
+    const res = await h.create(admin, '/quotations', { customerId: foreignCustomer.id, amount: '1' });
     expect(res.status).toBe(422);
     expect(res.body.fieldErrors.customerId).toBe('not_found');
 
-    const theirs = await newQuotation(h, other, foreignCustomer.id, { opportunity: 'Foreign deal' });
+    const theirs = await newQuotation(h, other, foreignCustomer.id);
     expect((await h.call(admin, 'get', `/quotations/${theirs.id}`)).status).toBe(404);
     expect((await h.call(admin, 'get', `/quotations/${theirs.id}/history`)).status).toBe(404);
-    expect((await h.change(admin, 'patch', `/quotations/${theirs.id}`, 1, { opportunity: 'Hijack' })).status).toBe(404);
+    expect((await h.change(admin, 'patch', `/quotations/${theirs.id}`, 1, { notes: 'Hijack' })).status).toBe(404);
     expect((await changePhase(h, admin, theirs.id, 1, { toPhase: 'TENDER' })).status).toBe(404);
     expect((await h.call(admin, 'get', '/quotations/not-a-uuid')).status).toBe(404);
     for (const path of ['/quotations', '/quotations?q=Foreign', `/quotations?number=${theirs.quotationNo}`, `/quotations?customerId=${foreignCustomer.id}`]) {
@@ -260,14 +260,14 @@ describe('tenant isolation and permissions (T18)', () => {
       expect((list.body.items as { id: string }[]).map((x) => x.id)).not.toContain(theirs.id);
     }
     const own = await h.call(other, 'get', `/quotations/${theirs.id}`);
-    expect(own.body).toMatchObject({ opportunity: 'Foreign deal', phase: 'AWAITING', rowVersion: 1 });
+    expect(own.body).toMatchObject({ phase: 'AWAITING', rowVersion: 1 });
   });
 
   it('answers 403 for same-company roles without the permission', async () => {
     const q = await newQuotation(h, admin, customerId);
     expect((await h.call(reader, 'get', `/quotations/${q.id}`)).status).toBe(200);
     for (const res of [
-      await h.create(reader, '/quotations', { customerId, opportunity: 'x', amount: '1' }),
+      await h.create(reader, '/quotations', { customerId, amount: '1' }),
       await h.change(reader, 'patch', `/quotations/${q.id}`, 1, { notes: 'x' }),
       await changePhase(h, reader, q.id, 1, { toPhase: 'TENDER' }),
       await h.call(plain, 'get', '/quotations'),
@@ -276,5 +276,68 @@ describe('tenant isolation and permissions (T18)', () => {
       expect(res.status).toBe(403);
       expect(res.body.code).toBe('FORBIDDEN');
     }
+  });
+});
+
+// Task 4: no opportunity name; the POC (point of contact) comes from the customer and its name, phone and email are required.
+describe('POC details and no opportunity', () => {
+  it('fills the POC contact name, phone and email from the customer when they are not sent', async () => {
+    const c = await newCustomer(h, admin, `POC ${randomUUID().slice(0, 6)}`, { attn: 'Ms NOP', phone: '+971 50 111 2222', email: 'NOP@Example.test' });
+    const res = await h.create(admin, '/quotations', { customerId: c.id, amount: '100' });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(res.body).toMatchObject({ contactName: 'Ms NOP', contactPhone: '+971 50 111 2222', email: 'nop@example.test' });
+    expect(res.body).not.toHaveProperty('opportunity');
+  });
+  it('keeps POC details the user entered instead of the customer ones', async () => {
+    const c = await newCustomer(h, admin);
+    const res = await h.create(admin, '/quotations', {
+      customerId: c.id, amount: '100', contactName: 'Mr Site Manager', contactPhone: '+971 55 000 0001', email: 'site@example.test',
+    });
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ contactName: 'Mr Site Manager', contactPhone: '+971 55 000 0001', email: 'site@example.test' });
+  });
+  it('refuses a quotation without a POC name when the customer has no contact person, and accepts one entered', async () => {
+    const c = await newCustomer(h, admin);
+    // A customer created before the contact person was required (the phone was always required).
+    await h.sql(admin, 'UPDATE customers SET attn = NULL WHERE id = $1', [c.id]);
+    const res = await h.create(admin, '/quotations', { customerId: c.id, amount: '100' });
+    expect(res.status).toBe(422);
+    expect(res.body.fieldErrors).toEqual({ contactName: 'required' });
+    const blank = await h.create(admin, '/quotations', { customerId: c.id, amount: '100', contactName: '  ' });
+    expect(blank.status).toBe(422);
+    const ok = await h.create(admin, '/quotations', { customerId: c.id, amount: '100', contactName: 'Mr QRS' });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+  });
+  it('refuses a quotation without a POC email when the customer has no email, and accepts one entered', async () => {
+    const c = await newCustomer(h, admin);
+    await h.sql(admin, 'UPDATE customers SET email = NULL WHERE id = $1', [c.id]);
+    const res = await h.create(admin, '/quotations', { customerId: c.id, amount: '100' });
+    expect(res.status).toBe(422);
+    expect(res.body.fieldErrors).toEqual({ email: 'required' });
+    expect((await h.create(admin, '/quotations', { customerId: c.id, amount: '100', email: null })).status).toBe(422);
+    const ok = await h.create(admin, '/quotations', { customerId: c.id, amount: '100', email: 'Site@Example.test' });
+    expect(ok.status, JSON.stringify(ok.body)).toBe(201);
+    expect(ok.body.email).toBe('site@example.test');
+  });
+  it('no longer accepts an opportunity, and the POC name, phone and email cannot be cleared', async () => {
+    expect((await h.create(admin, '/quotations', { customerId, amount: '1', opportunity: 'Old field' })).status).toBe(422);
+    const q = await newQuotation(h, admin, customerId);
+    expect((await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { opportunity: 'x' })).status).toBe(422);
+    const cleared = await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { contactName: null, contactPhone: '', email: null });
+    expect(cleared.status).toBe(422);
+    expect(cleared.body.fieldErrors).toEqual({ contactName: 'required', contactPhone: 'required', email: 'required' });
+    const changed = await h.change(admin, 'patch', `/quotations/${q.id}`, 1, { contactName: 'Ms New POC' });
+    expect(changed.status).toBe(200);
+    expect(changed.body.contactName).toBe('Ms New POC');
+  });
+  it('searches by quotation number, POC name and customer name', async () => {
+    const o = await h.actor('qt-poc-search', 'managing-director');
+    const c = await newCustomer(h, o, 'Zeta Builders LLC', { attn: 'Mr Unique Poc' });
+    const q = await newQuotation(h, o, c.id);
+    await newQuotation(h, o, (await newCustomer(h, o, 'Other LLC')).id);
+    const ids = async (s: string) => ((await h.call(o, 'get', `/quotations?q=${encodeURIComponent(s)}`)).body.items as { id: string }[]).map((x) => x.id);
+    expect(await ids('zeta')).toEqual([q.id]);
+    expect(await ids('unique poc')).toEqual([q.id]);
+    expect(await ids(q.quotationNo)).toEqual([q.id]);
   });
 });

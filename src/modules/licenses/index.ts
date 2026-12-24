@@ -55,14 +55,16 @@ function toDto(r: LicenseRow): LicenseDto {
   };
 }
 
-const createSchema = z
+/** The certificate part of a license: TPC ID, expiry date and an uploaded (scanned Clean) file. */
+export const certificateSchema = z
   .object({
-    machineId: z.uuid(),
     tpcId: text(100),
     expiresOn: isoDate,
     fileId: z.uuid(),
   })
   .strict();
+export type CertificateInput = z.infer<typeof certificateSchema>;
+const createSchema = certificateSchema.extend({ machineId: z.uuid() }).strict();
 const listSchema = z.object({
   machineId: z.uuid().optional(),
   active: z.enum(['true', 'false']).optional(),
@@ -74,6 +76,68 @@ async function loadLicense(tx: TxClient, principal: Principal, id: string, actio
   if (!row) throw new AppError('NOT_FOUND', 'License not found');
   assertInScope(principal, action, row.branch_id);
   return row;
+}
+
+/**
+ * Saves a license for a machine the caller may write, inside the caller's transaction: checks the file is attachable,
+ * inserts the license, sets the machine's TPC expiry to the license's expiry date, and records both audit events.
+ * Used by `POST /licenses` and by `POST /machines` (certificate uploaded while creating the fleet).
+ * `missingFile: 'validation'` reports an unknown file as a 422 on `fileField` instead of a 404.
+ */
+export async function insertLicense(
+  tx: TxClient,
+  principal: Principal,
+  machineId: string,
+  cert: CertificateInput,
+  correlationId: string,
+  opts: { missingFile?: 'not_found' | 'validation'; fileField?: string } = {},
+): Promise<LicenseDto> {
+  const tpcId = cert.tpcId.trim();
+  if (tpcId === '') throw new AppError('VALIDATION_ERROR', 'TPC ID is required', { tpcId: 'required' });
+  if (opts.missingFile === 'validation') {
+    const f = await tx.query('SELECT 1 FROM files WHERE id = $1', [cert.fileId]);
+    if (f.rowCount === 0) throw new AppError('VALIDATION_ERROR', 'Certificate file not found', { [opts.fileField ?? 'fileId']: 'not_found' });
+  }
+  // 404 for another company's file, 422 FILE_INVALID unless the file is Verified and scanned Clean.
+  await assertAttachable(tx, cert.fileId);
+  const ins = await tx.query<{ id: string }>(
+    `INSERT INTO licenses (org_id, machine_id, tpc_id, expires_on, file_id, created_by, updated_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id`,
+    [principal.orgId, machineId, tpcId, cert.expiresOn, cert.fileId, principal.userId],
+  );
+  // The fleet's TPC expiry becomes this license's expiry date (shown on the Fleet page), in the same transaction.
+  const before = await tx.query<{ tpc_expires_on: string | null }>(
+    `SELECT to_char(tpc_expires_on, 'YYYY-MM-DD') AS tpc_expires_on FROM machines WHERE id = $1 FOR UPDATE`, [machineId],
+  );
+  await tx.query(
+    `UPDATE machines SET tpc_expires_on = $2, updated_at = now(), updated_by = $3, row_version = row_version + 1 WHERE id = $1`,
+    [machineId, cert.expiresOn, principal.userId],
+  );
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId,
+    action: 'machine.tpc_expiry_set',
+    entityType: 'machine',
+    entityId: machineId,
+    correlationId,
+    reason: `License ${tpcId} uploaded`,
+    before: { tpcExpiresOn: before.rows[0]?.tpc_expires_on ?? null },
+    after: { tpcExpiresOn: cert.expiresOn },
+  });
+  const dto = toDto(await loadLicense(tx, principal, ins.rows[0].id, 'machines.write'));
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId,
+    action: 'license.created',
+    entityType: 'license',
+    entityId: dto.id,
+    correlationId,
+    after: { machineId: dto.machineId, fleetNo: dto.fleetNo, tpcId: dto.tpcId, expiresOn: dto.expiresOn, fileId: dto.fileId },
+  });
+  return dto;
+}
+
+/** Maps the one-active-license-per-TPC-ID index to a 409 on `field`; rethrows anything else. */
+export function mapLicenseDuplicate(err: unknown, field = 'tpcId'): never {
+  mapUniqueViolation(err, { uq_licenses_machine_tpc: field }, 'This fleet already has a license with this TPC ID');
 }
 
 /**
@@ -116,57 +180,22 @@ export function licensesRouter(): Router {
 
   router.post('/licenses', requireAction('machines.write'), idempotencyMiddleware({ required: true }), async (req, res) => {
     const principal = principalWith(req, 'machines.write');
-    const input = createSchema.parse(req.body ?? {});
-    const tpcId = input.tpcId.trim();
-    if (tpcId === '') throw new AppError('VALIDATION_ERROR', 'TPC ID is required', { tpcId: 'required' });
+    const { machineId, ...cert } = createSchema.parse(req.body ?? {});
     const ctx = getIdempotency(res);
     let result;
     try {
       result = await withTransaction(principal.orgId, (tx) =>
         runIdempotent(tx, principal.orgId, 'licenses.create', ctx, async () => {
-          const m = await tx.query<{ branch_id: string; active: boolean }>('SELECT branch_id, active FROM machines WHERE id = $1', [input.machineId]);
+          const m = await tx.query<{ branch_id: string; active: boolean }>('SELECT branch_id, active FROM machines WHERE id = $1', [machineId]);
           const machine = m.rows[0];
           if (!machine) throw new AppError('VALIDATION_ERROR', 'Fleet not found', { machineId: 'not_found' });
           assertInScope(principal, 'machines.write', machine.branch_id);
-          // 404 for another company's file, 422 FILE_INVALID unless the file is Verified and scanned Clean.
-          await assertAttachable(tx, input.fileId);
-          const ins = await tx.query<{ id: string }>(
-            `INSERT INTO licenses (org_id, machine_id, tpc_id, expires_on, file_id, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $6) RETURNING id`,
-            [principal.orgId, input.machineId, tpcId, input.expiresOn, input.fileId, principal.userId],
-          );
-          // The fleet's TPC expiry becomes this license's expiry date (shown on the Fleet page), in the same transaction.
-          const before = await tx.query<{ tpc_expires_on: string | null }>(
-            `SELECT to_char(tpc_expires_on, 'YYYY-MM-DD') AS tpc_expires_on FROM machines WHERE id = $1 FOR UPDATE`, [input.machineId],
-          );
-          await tx.query(
-            `UPDATE machines SET tpc_expires_on = $2, updated_at = now(), updated_by = $3, row_version = row_version + 1 WHERE id = $1`,
-            [input.machineId, input.expiresOn, principal.userId],
-          );
-          await recordAudit(tx, principal.orgId, {
-            actorUserId: principal.userId,
-            action: 'machine.tpc_expiry_set',
-            entityType: 'machine',
-            entityId: input.machineId,
-            correlationId: req.correlationId,
-            reason: `License ${tpcId} uploaded`,
-            before: { tpcExpiresOn: before.rows[0]?.tpc_expires_on ?? null },
-            after: { tpcExpiresOn: input.expiresOn },
-          });
-          const dto = toDto(await loadLicense(tx, principal, ins.rows[0].id, 'machines.write'));
-          await recordAudit(tx, principal.orgId, {
-            actorUserId: principal.userId,
-            action: 'license.created',
-            entityType: 'license',
-            entityId: dto.id,
-            correlationId: req.correlationId,
-            after: { machineId: dto.machineId, fleetNo: dto.fleetNo, tpcId: dto.tpcId, expiresOn: dto.expiresOn, fileId: dto.fileId },
-          });
+          const dto = await insertLicense(tx, principal, machineId, cert, req.correlationId);
           return { status: 201, body: dto };
         }),
       );
     } catch (err) {
-      mapUniqueViolation(err, { uq_licenses_machine_tpc: 'tpcId' }, 'This fleet already has a license with this TPC ID');
+      mapLicenseDuplicate(err);
     }
     res.status(result.status).json(result.body);
   });

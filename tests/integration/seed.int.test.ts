@@ -26,7 +26,7 @@ describe('seed:dev against fleet_test', () => {
     expect(second.orgId).toBe(first.orgId);
     expect(second.counts).toEqual(first.counts);
     expect(first.counts).toMatchObject({
-      organizations: 1, branches: 3, users: 1, customers: 8, machines: 5, quotations: 4, hire_agreements: 1, customer_lpos: 1,
+      organizations: 1, branches: 3, users: 1, customers: 8, machines: 5, quotations: 4, hire_agreements: 3, customer_lpos: 1, // the Won agreement plus the blank Drafts of the two open quotations
     });
 
     await inTenant(migratorUrl(), first.orgId, async (c) => {

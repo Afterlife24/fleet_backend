@@ -22,7 +22,20 @@ async function newMqd() {
     bookingId: c.booking.id, phase: 'HIRE', hirerName: 'DEF Trading LLC', formSchemaVersion: 'v1', fields: { hourMeter: '120' },
   });
   expect(res.status, JSON.stringify(res.body)).toBe(201);
-  return res.body as { id: string; number: string; rowVersion: number; status: string };
+  return { ...(res.body as { id: string; number: string; rowVersion: number; status: string }), chain: c };
+}
+const OFF_HIRE = { offHireJA: 'JKL', offHireHirer: 'Mr KLM', offHireDate: '2027-03-09', offHireHirerSign: 'true' };
+/** Step 1 saved (On Hire locked), step 2 filled (an Off Hire photo and the Off Hire details). Returns the row version. */
+async function readyToComplete(m: { id: string; rowVersion: number }): Promise<number> {
+  const saved = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, m.rowVersion, { fields: { hourMeter: '120', onHireSaved: 'true' } });
+  expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+  const up = await h.upload(admin, pngBytes(), 'off.png', 'image/png');
+  expect((await h.create(admin, '/evidence', { fileId: up.body.id, mqdReportId: m.id, photoRole: 'off_photoBodyLeft' })).status).toBe(201);
+  const off = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, saved.body.rowVersion, {
+    fields: { hourMeter: '120', onHireSaved: 'true', ...OFF_HIRE },
+  });
+  expect(off.status, JSON.stringify(off.body)).toBe(200);
+  return off.body.rowVersion as number;
 }
 const complete = (a: Actor, id: string, version: number) => h.change(a, 'post', `/mqd-reports/${id}/complete`, version, {});
 const addPhoto = async (id: string) => {
@@ -70,10 +83,11 @@ describe('MQD save and complete', () => {
 
   it('Complete locks the MQD: no edits, no new photos, and it cannot be completed twice', async () => {
     const m = await newMqd();
+    const version = await readyToComplete(m);
     const before = Date.now();
-    const done = await complete(admin, m.id, m.rowVersion);
+    const done = await complete(admin, m.id, version);
     expect(done.status, JSON.stringify(done.body)).toBe(200);
-    expect(done.body).toMatchObject({ status: 'Completed', completedByName: expect.any(String), rowVersion: m.rowVersion + 1 });
+    expect(done.body).toMatchObject({ status: 'Completed', completedByName: expect.any(String), rowVersion: version + 1 });
     expect(Date.parse(done.body.completedAt)).toBeGreaterThanOrEqual(before - 5000);
     expect((await h.audit(admin, 'mqd_report.completed')).length).toBeGreaterThanOrEqual(1);
 
@@ -82,7 +96,8 @@ describe('MQD save and complete', () => {
     expect(edit.body.fieldErrors.status).toBe('completed');
     expect(edit.body.message).toContain('can no longer be edited');
 
-    const photo = await addPhoto(m.id);
+    const up = await h.upload(admin, pngBytes(), 'p.png', 'image/png');
+    const photo = await h.create(admin, '/evidence', { fileId: up.body.id, mqdReportId: m.id, photoRole: 'off_photoPlatform' });
     expect(photo.status).toBe(422);
     expect(photo.body.fieldErrors.mqdReportId).toBe('completed');
 
@@ -91,12 +106,46 @@ describe('MQD save and complete', () => {
     expect(again.body.fieldErrors.status).toBe('already_completed');
 
     const read = await h.call(admin, 'get', `/mqd-reports/${m.id}`);
-    expect(read.body).toMatchObject({ status: 'Completed', fields: { hourMeter: '120' }, rowVersion: done.body.rowVersion });
+    expect(read.body).toMatchObject({ status: 'Completed', fields: { hourMeter: '120', ...OFF_HIRE }, rowVersion: done.body.rowVersion });
+  });
+  it('an On Hire MQD completes only after On Hire is saved and the Off Hire photos and details are in', async () => {
+    const m = await newMqd();
+    const early = await complete(admin, m.id, m.rowVersion);
+    expect(early.status).toBe(422);
+    expect(early.body.fieldErrors.status).toBe('on_hire_not_saved');
+    const saved = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, m.rowVersion, { fields: { hourMeter: '120', onHireSaved: 'true' } });
+    const nothing = await complete(admin, m.id, saved.body.rowVersion);
+    expect(nothing.status).toBe(422);
+    expect(nothing.body.fieldErrors).toEqual({
+      offHireJA: 'required', offHireHirer: 'required', offHireDate: 'required', offHireHirerSign: 'required', offHirePhotos: 'required',
+    });
+    expect(nothing.body.message).toContain('upload the Off Hire photos and fill in the Off Hire details');
+    const details = await h.change(admin, 'patch', `/mqd-reports/${m.id}`, saved.body.rowVersion, {
+      fields: { hourMeter: '120', onHireSaved: 'true', ...OFF_HIRE },
+    });
+    expect((await complete(admin, m.id, details.body.rowVersion)).body.fieldErrors).toEqual({ offHirePhotos: 'required' });
+    expect((await h.call(admin, 'get', `/mqd-reports/${m.id}`)).body.status).toBe('Draft');
+  });
+  it('a duplicate names the fleet, the booking and the existing MQD', async () => {
+    const m = await newMqd();
+    const res = await h.create(admin, '/mqd-reports', {
+      bookingId: m.chain.booking.id, phase: 'HIRE', hirerName: 'DEF Trading LLC', formSchemaVersion: 'v1', fields: {},
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('DUPLICATE');
+    expect(res.body.fieldErrors).toMatchObject({ bookingId: 'duplicate', existingId: m.id });
+    const [b] = await h.sql<{ fleet_no: string; reference: string }>(
+      admin, 'SELECT m.fleet_no, b.reference FROM bookings b JOIN machines m ON m.id = b.machine_id WHERE b.id = $1', [m.chain.booking.id],
+    );
+    expect(res.body.message).toBe(
+      `Fleet ${b.fleet_no} already has an On Hire (delivery) MQD for booking ${b.reference}: ${m.number}. Open it instead of creating a new one.`,
+    );
   });
 
   it('Complete needs the current row version, and another company cannot see the MQD', async () => {
     const m = await newMqd();
-    const stale = await complete(admin, m.id, m.rowVersion + 3);
+    await readyToComplete(m);
+    const stale = await complete(admin, m.id, m.rowVersion + 9);
     expect(stale.status).toBe(409);
     expect((await h.call(admin, 'get', `/mqd-reports/${m.id}`)).body.status).toBe('Draft');
     expect((await complete(other, m.id, m.rowVersion)).status).toBe(404);

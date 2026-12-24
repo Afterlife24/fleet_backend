@@ -94,6 +94,23 @@ afterAll(async () => {
 });
 
 describe('company profile', () => {
+  it('reports missing profile fields until name, license, TRN, address, city, country, phone and email are set', async () => {
+    const o = await actor('profile-complete', 'managing-director');
+    const before = await call(o, 'get', '/company');
+    expect(before.body.profileComplete).toBe(false);
+    expect(before.body.missingProfileFields).toEqual(expect.arrayContaining(['tradeLicense', 'taxRegistrationNo', 'city', 'countryCode', 'phone', 'email']));
+    expect((await change(o, 'patch', '/company', before.body.rowVersion, { countryCode: 'UAE' })).status).toBe(422);
+    const done = await change(o, 'patch', '/company', before.body.rowVersion, {
+      tradeLicense: 'TL-1', taxRegistrationNo: '100000000000003', address: 'Plot 1', city: 'Dubai', countryCode: 'ae',
+      phone: '+971 4 000 0000', email: 'info@profile.test',
+    });
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+    expect(done.body).toMatchObject({ city: 'Dubai', countryCode: 'AE', profileComplete: true, missingProfileFields: [] });
+    // The placeholder address written by user:add counts as missing.
+    const reset = await change(o, 'patch', '/company', done.body.rowVersion, { address: 'Not set' });
+    expect(reset.body.missingProfileFields).toEqual(['address']);
+  });
+
   it('reads the profile with issuer fields, the seven gating booleans and a version header', async () => {
     const res = await call(admin, 'get', '/company');
     expect(res.status).toBe(200);

@@ -25,6 +25,8 @@ interface LpoRow {
   amount: string | null;
   currency_code: string;
   file_id: string | null;
+  file_name: string | null;
+  file_content_type: string | null;
   notes: string | null;
   created_at: Date;
   updated_at: Date;
@@ -42,7 +44,10 @@ export interface CustomerLpoDto {
   validUntil: string | null;
   amount: string | null;
   currencyCode: string;
+  /** The attached LPO file (PDF, PNG or JPEG), downloaded through `/files/:id/content`. */
   fileId: string | null;
+  fileName: string | null;
+  fileContentType: string | null;
   notes: string | null;
   createdAt: string;
   updatedAt: string;
@@ -50,8 +55,10 @@ export interface CustomerLpoDto {
 }
 
 const COLUMNS = `l.id, l.quotation_id, l.hire_agreement_id, l.customer_id, l.lpo_no, to_char(l.received_on, 'YYYY-MM-DD') AS received_on,
-  to_char(l.valid_until, 'YYYY-MM-DD') AS valid_until, l.amount, l.currency_code, l.file_id, l.notes, l.created_at, l.updated_at, l.row_version`;
-const FROM = 'customer_lpos l JOIN quotations q ON q.id = l.quotation_id AND q.org_id = l.org_id';
+  to_char(l.valid_until, 'YYYY-MM-DD') AS valid_until, l.amount, l.currency_code, l.file_id, f.original_name AS file_name,
+  COALESCE(f.detected_mime, f.declared_mime) AS file_content_type, l.notes, l.created_at, l.updated_at, l.row_version`;
+const FROM = `customer_lpos l JOIN quotations q ON q.id = l.quotation_id AND q.org_id = l.org_id
+  LEFT JOIN files f ON f.org_id = l.org_id AND f.id = l.file_id`;
 
 export function lpoToDto(r: LpoRow): CustomerLpoDto {
   return {
@@ -65,6 +72,8 @@ export function lpoToDto(r: LpoRow): CustomerLpoDto {
     amount: r.amount,
     currencyCode: r.currency_code,
     fileId: r.file_id,
+    fileName: r.file_name,
+    fileContentType: r.file_content_type,
     notes: r.notes,
     createdAt: r.created_at.toISOString(),
     updatedAt: r.updated_at.toISOString(),

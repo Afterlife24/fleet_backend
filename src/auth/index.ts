@@ -5,7 +5,7 @@ import type { ServerConfig } from '../config.js';
 import { loadOrCreateDevSecret } from './devCredentials.js';
 import { createDevFixture } from './devFixtureAuth.js';
 import { authMiddleware, requirePrincipal } from './middleware.js';
-import { createOidcVerifier } from './oidcAdapter.js';
+import { createOidcVerifier, type TokenVerifier } from './oidcAdapter.js';
 import type { AuthMode } from './types.js';
 
 export interface AuthRuntime {
@@ -14,6 +14,10 @@ export interface AuthRuntime {
   publicRouter: Router;
   /** Verifies the credential and attaches `req.principal`. */
   middleware: RequestHandler;
+  /**
+   * Verifies a token without requiring a user record. Only for self sign-up, where the user does not exist yet.
+   */
+  tokenVerifier: TokenVerifier;
 }
 
 export interface AuthRuntimeOptions {
@@ -34,6 +38,7 @@ export function createAuthRuntime(
     return {
       authMode: 'development-fixture',
       publicRouter: fixture.router,
+      tokenVerifier: fixture.verifier,
       middleware: authMiddleware({
         verifier: fixture.verifier,
         pool,
@@ -44,14 +49,12 @@ export function createAuthRuntime(
   }
   const oidc = config.auth.oidc;
   if (!oidc) throw new Error('OIDC settings are required when AUTH_MODE is oidc');
+  const verifier = createOidcVerifier(oidc, options.oidcKeyResolver);
   return {
     authMode: 'oidc',
     publicRouter: Router(),
-    middleware: authMiddleware({
-      verifier: createOidcVerifier(oidc, options.oidcKeyResolver),
-      pool,
-      authMode: 'oidc',
-    }),
+    tokenVerifier: verifier,
+    middleware: authMiddleware({ verifier, pool, authMode: 'oidc' }),
   };
 }
 

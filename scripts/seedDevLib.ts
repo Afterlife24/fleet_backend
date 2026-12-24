@@ -80,7 +80,7 @@ const FIXTURE_ROLE = roleCodeFromName('Managing Director');
 const CRM_CHAIN_APPS = [...new Set([
   'dashboard', 'fleet', 'quotation', 'lpo', 'crm', 'customer_ani', 'invoice',
   // Full rental chain (stages 2+).
-  'planner', 'transport', 'gate', 'delivery_note', 'collection_note', 'mqd', 'third_party_services', 'phi',
+  'planner', 'transport', 'gate', 'delivery_note', 'collection_note', 'mqd', 'phi',
 ].flatMap(withDependencies))];
 
 const CUSTOMERS = [
@@ -105,17 +105,16 @@ const MACHINES = [
 type Phase = 'AWAITING' | 'TENDER' | 'LOST' | 'WON';
 interface QuoteSeed {
   customer: number;
-  opportunity: string;
   amount: number;
   phase: Phase;
   path: Phase[]; // phases after creation, in order
   reason?: string;
 }
 const QUOTATIONS: QuoteSeed[] = [
-  { customer: 0, opportunity: 'ABC tower scissor lifts', amount: 18000, phase: 'AWAITING', path: [] },
-  { customer: 1, opportunity: 'DEF warehouse boom lift', amount: 26500, phase: 'TENDER', path: ['TENDER'] },
-  { customer: 2, opportunity: 'GHI facade works', amount: 41000, phase: 'LOST', path: ['TENDER', 'LOST'], reason: 'Customer chose another supplier on price.' },
-  { customer: 3, opportunity: 'JKL mall fit-out', amount: 12500, phase: 'WON', path: ['TENDER', 'WON'] },
+  { customer: 0, amount: 18000, phase: 'AWAITING', path: [] },
+  { customer: 1, amount: 26500, phase: 'TENDER', path: ['TENDER'] },
+  { customer: 2, amount: 41000, phase: 'LOST', path: ['TENDER', 'LOST'], reason: 'Customer chose another supplier on price.' },
+  { customer: 3, amount: 12500, phase: 'WON', path: ['TENDER', 'WON'] },
 ];
 
 const pad = (n: number, width = 4): string => String(n).padStart(width, '0');
@@ -173,9 +172,9 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
       await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
 
       await client.query(
-        `INSERT INTO organizations (id, code, name, trade_license, tax_registration_no, address, phone, email, timezone,
-                                    currency_code, vat_rate, gating_rules)
-         VALUES ($1, $2, 'Dev Fleet Rental LLC', 'DEV-TL-0001', 'DEV-TRN-100000000000003', 'Al Quoz Industrial Area 3, Dubai',
+        `INSERT INTO organizations (id, code, name, trade_license, tax_registration_no, address, city, country_code, phone, email,
+                                    timezone, currency_code, vat_rate, gating_rules)
+         VALUES ($1, $2, 'Dev Fleet Rental LLC', 'DEV-TL-0001', 'DEV-TRN-100000000000003', 'Al Quoz Industrial Area 3', 'Dubai', 'AE',
                  '+971 4 000 0000', 'info@dev-fleet.example.test', 'Asia/Dubai', 'AED', 0.05, $3::jsonb)
          ON CONFLICT (id) DO NOTHING`,
         [orgId, SEED_ORG_CODE, JSON.stringify(GATING_RULES)],
@@ -232,10 +231,10 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
       for (const [i, name] of CUSTOMERS.entries()) {
         const code = `CUS-${SEED_YEAR}${pad(i + 1)}`;
         await client.query(
-          `INSERT INTO customers (org_id, customer_code, name, email, phone, address, credit_limit, branch_id, created_by, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6, 50000, $7, $8, $8) ON CONFLICT (org_id, customer_code) DO NOTHING`,
+          `INSERT INTO customers (org_id, customer_code, name, attn, email, company_email, phone, address, credit_limit, branch_id, created_by, updated_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 50000, $9, $10, $10) ON CONFLICT (org_id, customer_code) DO NOTHING`,
           [
-            orgId, code, name, `accounts${i + 1}@example.test`, `+971 4 100 ${pad(i + 1)}`, `Office ${i + 1}, Business Bay, Dubai`,
+            orgId, code, name, `Contact ${i + 1}`, `accounts${i + 1}@example.test`, `info${i + 1}@example.test`, `+971 4 100 ${pad(i + 1)}`, `Office ${i + 1}, Business Bay, Dubai`,
             branchIds.get('DXB'), userId,
           ],
         );
@@ -275,14 +274,16 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
         const won = q.phase === 'WON';
         const lost = q.phase === 'LOST';
         await client.query(
-          `INSERT INTO quotations (org_id, branch_id, customer_id, quotation_no, opportunity, email, amount, currency_code, phase,
-                                   sales_user_id, lost_reason, lost_at, lost_by, won_at, created_by, updated_by)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'AED', $8, $9, $10,
-                   CASE WHEN $11::boolean THEN now() END, CASE WHEN $11::boolean THEN $9::uuid END,
-                   CASE WHEN $12::boolean THEN now() END, $9, $9)
+          // POC details are the customer's contact person, phone and email (seeded above), as the API defaults them.
+          `INSERT INTO quotations (org_id, branch_id, customer_id, quotation_no, email, contact_name, contact_phone, amount, currency_code,
+                                   phase, sales_user_id, lost_reason, lost_at, lost_by, won_at, created_by, updated_by)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'AED', $9, $10, $11,
+                   CASE WHEN $12::boolean THEN now() END, CASE WHEN $12::boolean THEN $10::uuid END,
+                   CASE WHEN $13::boolean THEN now() END, $10, $10)
            ON CONFLICT (org_id, quotation_no) DO NOTHING`,
           [
-            orgId, branchIds.get('DXB'), customerIds[q.customer], no, q.opportunity, `accounts${q.customer + 1}@example.test`, q.amount,
+            orgId, branchIds.get('DXB'), customerIds[q.customer], no, `accounts${q.customer + 1}@example.test`,
+            `Contact ${q.customer + 1}`, `+971 4 100 ${pad(q.customer + 1)}`, q.amount,
             q.phase, userId, lost ? (q.reason ?? null) : null, lost, won,
           ],
         );
@@ -329,6 +330,23 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
         ],
       );
       const agreementId = (await one<{ id: string }>(client, 'SELECT id FROM hire_agreements WHERE org_id = $1 AND agreement_no = $2', [orgId, agreementNo])).id;
+      // Every open quotation has its blank Draft agreement, as the API creates it with the quotation (migration 0011).
+      // Agreements are not created by hand: the Quotation / Hire Agreement screen only fills these in.
+      for (const [i, q] of QUOTATIONS.entries()) {
+        if (q.phase !== 'AWAITING' && q.phase !== 'TENDER') continue;
+        await client.query(
+          `INSERT INTO hire_agreements (org_id, quotation_id, customer_id, agreement_no, agreement_date, status, issuer_snapshot,
+                                        customer_snapshot, capacity, working_height, hire_duration, created_by, updated_by)
+           VALUES ($1, $2, $3, $4, (now() AT TIME ZONE 'UTC')::date, 'Draft', $5::jsonb, $6::jsonb, '', '', '', $7, $7)
+           ON CONFLICT (org_id, agreement_no) WHERE status <> 'Cancelled' DO NOTHING`,
+          [
+            orgId, quotationIds[i], customerIds[q.customer], `QT-${SEED_YEAR}${pad(i + 1)}`,
+            JSON.stringify({ name: 'Dev Fleet Rental LLC', address: 'Al Quoz Industrial Area 3, Dubai', taxRegistrationNo: 'DEV-TRN-100000000000003' }),
+            JSON.stringify({ name: CUSTOMERS[q.customer], address: `Office ${q.customer + 1}, Business Bay, Dubai` }),
+            userId,
+          ],
+        );
+      }
       await client.query(
         `INSERT INTO customer_lpos (org_id, quotation_id, hire_agreement_id, customer_id, lpo_no, received_on, valid_until, amount,
                                     currency_code, created_by, updated_by)

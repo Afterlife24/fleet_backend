@@ -23,8 +23,8 @@ async function insertCustomer(c: pg.Client, org: SeededOrg): Promise<string> {
 async function insertQuotation(c: pg.Client, org: SeededOrg, customerId: string): Promise<string> {
   const id = randomUUID();
   await c.query(
-    `INSERT INTO quotations (id, org_id, customer_id, quotation_no, opportunity, amount, currency_code)
-     VALUES ($1, $2, $3, $4, 'Opp', 1000, 'AED')`,
+    `INSERT INTO quotations (id, org_id, customer_id, quotation_no, amount, currency_code)
+     VALUES ($1, $2, $3, $4, 1000, 'AED')`,
     [id, org.orgId, customerId, `Q-${uid()}`],
   );
   return id;

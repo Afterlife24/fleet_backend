@@ -114,11 +114,14 @@ describe('hire agreement creation', () => {
   });
 
   it('keeps issuer and customer snapshots unchanged after the masters change', async () => {
-    const customer = await newCustomer(h, admin, 'Snapshot Co', { taxRegistrationNo: 'TRN-1', attn: 'Ms Contact', email: 'snap@example.com' });
+    const customer = await newCustomer(h, admin, 'Snapshot Co', {
+      taxRegistrationNo: 'TRN-1', attn: 'Ms Contact', email: 'snap@example.com', companyEmail: 'info@snapshot.example.com',
+    });
     const quotation = await newQuotation(h, admin, customer.id);
     const agreement = await newAgreement(admin, quotation);
+    // The hirer email on the agreement is the company email (the POC email is on the quotation).
     expect(agreement.customerSnapshot).toMatchObject({
-      name: 'Snapshot Co', taxRegistrationNo: 'TRN-1', attention: 'Ms Contact', email: 'snap@example.com', contact: '+971 4 000 0000', address: 'Dubai',
+      name: 'Snapshot Co', taxRegistrationNo: 'TRN-1', attention: 'Ms Contact', email: 'info@snapshot.example.com', contact: '+971 4 000 0000', address: 'Dubai',
     });
     const before = (await h.call(admin, 'get', `/hire-agreements/${agreement.id}`)).body;
     expect(before.issuerSnapshot).toMatchObject({ name: expect.stringContaining('Org ha-admin'), address: 'Test address' });

@@ -70,6 +70,8 @@ interface OrganizationRow {
   trade_license: string | null;
   tax_registration_no: string | null;
   address: string;
+  city: string | null;
+  country_code: string | null;
   phone: string | null;
   email: string | null;
   timezone: string;
@@ -88,6 +90,8 @@ export interface CompanyDto {
   tradeLicense: string | null;
   taxRegistrationNo: string | null;
   address: string;
+  city: string | null;
+  countryCode: string | null;
   phone: string | null;
   email: string | null;
   timezone: string;
@@ -95,14 +99,44 @@ export interface CompanyDto {
   vatRate: number;
   status: string;
   gatingRules: GatingRules;
+  /** True when every field printed on quotations / hire agreements as the lessor is filled in. */
+  profileComplete: boolean;
+  /** The missing profile fields (API field names), empty when complete. */
+  missingProfileFields: CompanyProfileField[];
   updatedAt: string;
   rowVersion: number;
 }
 
+/** Profile fields required before the company's details can be printed on quotations and hire agreements. */
+export const REQUIRED_PROFILE_FIELDS = [
+  'name', 'tradeLicense', 'taxRegistrationNo', 'address', 'city', 'countryCode', 'phone', 'email',
+] as const;
+export type CompanyProfileField = (typeof REQUIRED_PROFILE_FIELDS)[number];
+
+/** Placeholder address written by `npm run user:add` for a new company; it counts as not filled in. */
+const PLACEHOLDER_ADDRESS = 'not set';
+
+export function missingProfileFields(r: Pick<OrganizationRow,
+  'name' | 'trade_license' | 'tax_registration_no' | 'address' | 'city' | 'country_code' | 'phone' | 'email'>): CompanyProfileField[] {
+  const blank = (v: string | null) => v === null || v.trim() === '';
+  const values: Record<CompanyProfileField, boolean> = {
+    name: blank(r.name),
+    tradeLicense: blank(r.trade_license),
+    taxRegistrationNo: blank(r.tax_registration_no),
+    address: blank(r.address) || r.address.trim().toLowerCase() === PLACEHOLDER_ADDRESS,
+    city: blank(r.city),
+    countryCode: blank(r.country_code),
+    phone: blank(r.phone),
+    email: blank(r.email),
+  };
+  return REQUIRED_PROFILE_FIELDS.filter((f) => values[f]);
+}
+
 const COLUMNS =
-  'id, code, name, trade_license, tax_registration_no, address, phone, email, timezone, currency_code, vat_rate, status, gating_rules, updated_at, row_version';
+  'id, code, name, trade_license, tax_registration_no, address, city, country_code, phone, email, timezone, currency_code, vat_rate, status, gating_rules, updated_at, row_version';
 
 function toDto(r: OrganizationRow): CompanyDto {
+  const missing = missingProfileFields(r);
   return {
     id: r.id,
     code: r.code,
@@ -110,6 +144,8 @@ function toDto(r: OrganizationRow): CompanyDto {
     tradeLicense: r.trade_license,
     taxRegistrationNo: r.tax_registration_no,
     address: r.address,
+    city: r.city,
+    countryCode: r.country_code,
     phone: r.phone,
     email: r.email,
     timezone: r.timezone,
@@ -117,6 +153,8 @@ function toDto(r: OrganizationRow): CompanyDto {
     vatRate: Number(r.vat_rate),
     status: r.status,
     gatingRules: r.gating_rules,
+    profileComplete: missing.length === 0,
+    missingProfileFields: missing,
     updatedAt: r.updated_at.toISOString(),
     rowVersion: Number(r.row_version),
   };
@@ -140,6 +178,8 @@ const patchSchema = z
     tradeLicense: optionalText(100),
     taxRegistrationNo: optionalText(100),
     address: text(500),
+    city: optionalText(100),
+    countryCode: z.union([z.string().trim().toUpperCase().regex(/^[A-Z]{2}$/), z.null()]),
     phone: optionalText(50),
     email: z.union([z.email().max(254), z.null()]),
     timezone: text(64).refine(isTimeZone, 'invalid timezone'),
@@ -154,6 +194,8 @@ const COLUMN_BY_FIELD: Record<keyof z.infer<typeof patchSchema>, string> = {
   tradeLicense: 'trade_license',
   taxRegistrationNo: 'tax_registration_no',
   address: 'address',
+  city: 'city',
+  countryCode: 'country_code',
   phone: 'phone',
   email: 'email',
   timezone: 'timezone',

@@ -73,8 +73,11 @@ export const BRANCHES = [
 
 const APPS = [...new Set([
   'dashboard', 'fleet', 'quotation', 'lpo', 'crm', 'customer_ani', 'invoice', 'planner', 'transport', 'gate',
-  'delivery_note', 'collection_note', 'mqd', 'third_party_services', 'phi',
+  'delivery_note', 'collection_note', 'mqd', 'phi', 'branches', 'machine_models',
 ].flatMap(withDependencies))];
+
+/** Point-of-contact names for the demo customers (letter-style, like every demo name). */
+const CONTACTS = ['Mr KLM', 'Ms NOP', 'Mr QRS', 'Ms TUV', 'Mr WXY', 'Ms ZAB', 'Mr CDE', 'Ms FGH', 'Mr IJK', 'Ms LMN'];
 
 const CUSTOMERS = [
   'ABC Company LLC', 'DEF Trading LLC', 'GHI Contracting LLC', 'JKL Builders LLC', 'MNO Properties LLC',
@@ -311,9 +314,9 @@ async function seedFoundation(client: pg.Client): Promise<Foundation> {
       return { orgId, created, userIds, branchIds };
     }
     await client.query(
-      `INSERT INTO organizations (id, code, name, trade_license, tax_registration_no, address, phone, email, timezone,
-                                  currency_code, vat_rate, gating_rules)
-       VALUES ($1, $2, $3, 'XYZ-TL-0001', '100000000000003', 'Plot A-1, Industrial Area 1, Dubai', '+971 4 000 1000',
+      `INSERT INTO organizations (id, code, name, trade_license, tax_registration_no, address, city, country_code, phone, email,
+                                  timezone, currency_code, vat_rate, gating_rules)
+       VALUES ($1, $2, $3, 'XYZ-TL-0001', '100000000000003', 'Plot A-1, Industrial Area 1', 'Dubai', 'AE', '+971 4 000 1000',
                'info@${DEMO_EMAIL_DOMAIN}', 'Asia/Dubai', 'AED', 0.05, $4::jsonb)`,
       [orgId, DEMO_ORG_CODE, DEMO_ORG_NAME, JSON.stringify(GATING_RULES)],
     );
@@ -421,8 +424,10 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   for (const [i, name] of CUSTOMERS.entries()) {
     const letters = name.slice(0, 3);
     customers.push(await api.create(pqr, '/customers', {
-      name, phone: `+971 4 200 ${pad(i + 1, 4)}`, address: `Office ${i + 1}, ${letters} Tower, Business Bay, Dubai`,
-      email: `accounts@${letters.toLowerCase()}.test`,
+      // Every customer has a company name and email, and a point of contact (name, phone, email); the code is allocated.
+      name, attn: CONTACTS[i % CONTACTS.length], phone: `+971 50 200 ${pad(i + 1, 4)}`,
+      address: `Office ${i + 1}, ${letters} Tower, Business Bay, Dubai`, email: `accounts@${letters.toLowerCase()}.test`,
+      companyEmail: `info@${letters.toLowerCase()}.test`,
     }));
   }
   log(`customers: ${customers.length}`);
@@ -431,12 +436,33 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   const models: Json[] = [];
   for (const m of MODELS) models.push(await api.create(ghi, '/machine-models', m));
   const machines: Json[] = [];
-  for (const [fleetNo, model, branch] of MACHINES) {
+  // TPC certificates uploaded while creating the fleet (days until expiry). One expiring soon, one expired, and the
+  // last two machines without a certificate, so the Fleet screen shows every TPC state.
+  const tpcDays = [150, 165, 120, 20, 175, 140, 90, -5, 160, 130];
+  const certificatePdf = (fleetNo: string, tpcId: string, expiresOn: string) =>
+    pdf(`TPC certificate ${tpcId}`, [`Fleet no: ${fleetNo}`, `TPC ID: ${tpcId}`, `Valid until: ${expiresOn}`, 'Issued by: ABC Inspection Services LLC']);
+  for (const [i, [fleetNo, model, branch]] of MACHINES.entries()) {
     const n = fleetNo.slice(-3);
+    let tpcCertificate: Json | undefined;
+    if (i < tpcDays.length) {
+      const tpcId = `TPC-${fleetNo}-A`;
+      const expiresOn = addDays(today, tpcDays[i]);
+      const fileId = await api.upload(ghi, certificatePdf(fleetNo, tpcId, expiresOn), `${fleetNo}-TPC.pdf`, 'application/pdf');
+      tpcCertificate = { tpcId, expiresOn, fileId };
+    }
     machines.push(await api.create(ghi, '/machines', {
       branchId: branchIds.get(branch), modelId: models[model].id, assetNo: `AST-${n}`, fleetNo, serialNo: `SN-${MODELS[model].model}-${n}`,
-      currentLocation: BRANCHES.find((b) => b.code === branch)?.name ?? 'Yard',
+      currentLocation: BRANCHES.find((b) => b.code === branch)?.name ?? 'Yard', tpcSupplier: tpcCertificate ? 'ABC Inspection Services LLC' : null,
+      ...(tpcCertificate ? { tpcCertificate } : {}),
     }));
+  }
+  // A renewal on the first machine: it lists two certificates and the newer one is current.
+  {
+    const m = machines[0];
+    const tpcId = `TPC-${m.fleetNo}-B`;
+    const expiresOn = addDays(today, 330);
+    const fileId = await api.upload(ghi, certificatePdf(String(m.fleetNo), tpcId, expiresOn), `${m.fleetNo}-TPC-renewal.pdf`, 'application/pdf');
+    await api.create(ghi, '/licenses', { machineId: m.id, tpcId, expiresOn, fileId });
   }
   for (const m of machines.slice(0, 4)) {
     const file = await api.upload(ghi, pdf(`Registration certificate ${m.fleetNo}`, [`Fleet no: ${m.fleetNo}`, `Asset no: ${m.assetNo}`, `Serial no: ${m.serialNo}`]), `${m.fleetNo}-registration.pdf`, 'application/pdf');
@@ -455,8 +481,9 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   }
 
   // Quotation helpers (phase 2).
-  const quote = (customer: Json, opportunity: string, amount: string) =>
-    api.create(pqr, '/quotations', { customerId: customer.id, opportunity, amount });
+  // No opportunity name: the POC (contact person, phone, email) is taken from the customer by the server.
+  const quote = (customer: Json, amount: string) =>
+    api.create(pqr, '/quotations', { customerId: customer.id, amount });
   const phase = async (q: Json, path: string[], reason = 'Customer decision') => {
     let cur = q;
     for (const toPhase of path) cur = await api.change(mno, 'POST', `/quotations/${q.id}/phase`, cur.rowVersion, { toPhase, reason });
@@ -473,8 +500,13 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
     const sent = await api.change(pqr, 'POST', `/hire-agreements/${ha.id}/sent`, ha.rowVersion, {});
     return api.change(pqr, 'POST', `/hire-agreements/${ha.id}/received`, sent.rowVersion, { reason: 'Signed copy received from customer' });
   };
-  const lpo = (q: Json, ha: Json, no: string, receivedOn: string) =>
-    api.create(pqr, '/customer-lpos', { quotationId: q.id, customerId: q.customerId, hireAgreementId: ha.id, lpoNo: no, receivedOn });
+  // Every LPO has the customer's LPO document attached (downloadable from the LPO list).
+  const lpo = async (q: Json, ha: Json, no: string, receivedOn: string) => {
+    const fileId = await api.upload(pqr, pdf(`Local Purchase Order ${no}`, [
+      `LPO No: ${no}`, `Quotation: ${q.quotationNo}`, `Hire agreement: ${ha.agreementNo}`, `Received: ${receivedOn}`, `Issued to: ${demoBrand.orgName}`,
+    ]), `${no}.pdf`, 'application/pdf');
+    return api.create(pqr, '/customer-lpos', { quotationId: q.id, customerId: q.customerId, hireAgreementId: ha.id, lpoNo: no, receivedOn, fileId });
+  };
   const booking = (m: Json, q: Json, ha: Json, lpoRow: Json | null, start: string, end: string, rate: string) =>
     api.create(jkl, '/bookings', {
       machineId: m.id, customerId: q.customerId, hireAgreementId: ha.id, ...(lpoRow ? { lpoId: lpoRow.id } : {}),
@@ -506,11 +538,23 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
     return api.command(vwx, `/gate-passes/${pass.id}/complete`, {}, [200]);
   };
   const hireDocs = async (b: Json, m: Json, q: Json) => {
-    const dn = await api.create(jkl, '/delivery-notes', { quotationId: q.id, driverName: 'KLM' });
-    const mqd = await api.create(yza, '/mqd-reports', {
-      bookingId: b.id, phase: 'HIRE', hirerName: CUSTOMERS[customers.findIndex((c) => c.id === b.customerId)], formSchemaVersion: 'v1',
-      fields: { hourMeter: '120', fuelLevel: 'Full', batteryCondition: 'Good', damages: 'None', fleetNo: m.fleetNo },
-    });
+    // The fleet is already out (Gate OUT); the delivery is then confirmed with "Mark as delivered".
+    const raised = await api.create(jkl, '/delivery-notes', { quotationId: q.id, driverName: 'KLM' });
+    const dn = await api.change(jkl, 'POST', `/delivery-notes/${raised.id}/deliver`, raised.rowVersion);
+    // MQD step 1, On Hire: details, sign-off and photos, then Save (On Hire is locked; it waits for the Off Hire set).
+    const hirerName = CUSTOMERS[customers.findIndex((c) => c.id === b.customerId)];
+    const onHire = {
+      hourMeter: '120', fuelLevel: 'Full', batteryCondition: 'Good', damages: 'None', fleetNo: m.fleetNo,
+      leaserNote: 'Machine delivered clean, fully charged, no damage.', hirerNote: 'Received in good condition.',
+      onHireJA: 'YZA', onHireHirer: CONTACTS[customers.findIndex((c) => c.id === b.customerId) % CONTACTS.length],
+      onHireDate: b.startDate, onHireHirerSign: 'true',
+    };
+    const draft = await api.create(yza, '/mqd-reports', { bookingId: b.id, phase: 'HIRE', hirerName, formSchemaVersion: 'v1', fields: onHire });
+    for (const [i, [role, rgb]] of ([['photoBodyLeft', [37, 99, 235]], ['photoHourMeter', [22, 163, 74]], ['photoFleetSerialReg', [217, 119, 6]]] as const).entries()) {
+      const fileId = await api.upload(yza, png(rgb[0], rgb[1], rgb[2]), `${m.fleetNo}-${role}.png`, 'image/png');
+      await api.create(yza, '/evidence', { fileId, mqdReportId: draft.id, photoRole: role, displayOrder: i });
+    }
+    const mqd = await api.change(yza, 'PATCH', `/mqd-reports/${draft.id}`, draft.rowVersion, { fields: { ...onHire, onHireSaved: 'true' } });
     const tps = await api.create(jkl, '/service-reports', {
       bookingId: b.id, phase: 'HIRE', lines: [
         { provider: 'NOP Cranes LLC', serviceType: 'Crane', description: `Offload ${m.fleetNo} at site`, serviceDate: b.startDate, quantity: '1', rate: '750' },
@@ -553,18 +597,18 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   const m = machines;
 
   // S1 ABC Company: new quotation, Awaiting.
-  await quote(cAbc, 'ABC tower scissor lifts', '18000');
+  await quote(cAbc, '18000');
   // S2 DEF Trading: in Tender.
-  await phase(await quote(cDef, 'DEF warehouse boom lift', '26500'), ['TENDER']);
+  await phase(await quote(cDef, '26500'), ['TENDER']);
   // S3 GHI Contracting: Lost.
-  await phase(await quote(cGhi, 'GHI facade works', '41000'), ['TENDER', 'LOST'], 'Customer chose another supplier on price');
+  await phase(await quote(cGhi, '41000'), ['TENDER', 'LOST'], 'Customer chose another supplier on price');
   // S4 JKL Builders: Awaiting with a draft hire agreement.
-  const q4 = await quote(cJkl, 'JKL mall fit-out', '12500');
+  const q4 = await quote(cJkl, '12500');
   await agreement(q4, m[7], addDays(today, 14), addDays(today, 104), '9000');
   log('quotations: awaiting, tender, lost, draft agreement');
 
   // S5 MNO Properties: agreement sent + received, LPO, booking Allocated, delivery scheduled, DN prepared.
-  const q5 = await quote(cMno, 'MNO villa project scissor lift', '9500');
+  const q5 = await quote(cMno, '9500');
   const ha5 = await sendAndReceive(await agreement(q5, m[0], addDays(today, 3), addDays(today, 93), '6000'));
   const lpo5 = await lpo(q5, ha5, 'LPO-MNO-001', today);
   const b5 = await booking(m[0], q5, ha5, lpo5, addDays(today, 3), addDays(today, 93), '200');
@@ -573,10 +617,10 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   log('S5 allocated booking with scheduled delivery');
 
   // On-hire chain used by S6-S9: quotation -> HA -> LPO -> booking -> delivery job -> Gate OUT (On Hire, auto Won).
-  const onHire = async (customer: Json, machine: Json, opp: string, monthly: string, startOffset: number, serial: number) => {
+  const onHire = async (customer: Json, machine: Json, monthly: string, startOffset: number, serial: number) => {
     const start = addDays(today, startOffset);
     const end = addDays(start, 180);
-    const q = await quote(customer, opp, String(Number(monthly) * 6));
+    const q = await quote(customer, String(Number(monthly) * 6));
     const ha = await sendAndReceive(await agreement(q, machine, start, end, monthly));
     const l = await lpo(q, ha, `LPO-${customer.name.slice(0, 3)}-001`, start);
     const b = await booking(machine, q, ha, l, start, end, String(Math.round(Number(monthly) / 30)));
@@ -589,7 +633,7 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   };
 
   // S6 PQR Engineering: on hire, first invoice issued with PDF and signed copy, DN document signed.
-  const s6 = await onHire(cPqr, m[1], 'PQR plant room access', '7500', 0, 2);
+  const s6 = await onHire(cPqr, m[1], '7500', 0, 2);
   const inv6 = await invoice(s6.q, s6.ha, s6.start, '7500', true);
   await attachSigned(stu, inv6.doc, `Tax invoice ${inv6.inv.invoiceNo}`);
   const dn6 = await generateDoc(jkl, 'DN', s6.docs.dn.id, `Delivery note ${s6.docs.dn.number}`, [`Delivery note: ${s6.docs.dn.number}`, `Machine: ${m[1].fleetNo}`], { number: s6.docs.dn.number });
@@ -597,13 +641,13 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   log('S6 on hire with invoice and signed documents');
 
   // S7 STU Facilities: on hire, invoiced, collection requested (CN + collection MQD/TPS + collection job), not yet back.
-  const s7 = await onHire(cStu, m[4], 'STU warehouse boom lift', '12000', 0, 3);
+  const s7 = await onHire(cStu, m[4], '12000', 0, 3);
   const inv7 = await invoice(s7.q, s7.ha, s7.start, '12000', true);
   await api.command(jkl, `/bookings/${s7.b.id}/collection`, { relatedInvoiceId: inv7.inv.id, collectionAddress: 'STU warehouse, Dubai' }, [201]);
   log('S7 collection requested');
 
   // S8 VWX Logistics: full cycle. Paid invoice, collection, Gate IN, intake passed and released to READY.
-  const s8 = await onHire(cVwx, m[2], 'VWX distribution centre scissor lift', '6500', 0, 4);
+  const s8 = await onHire(cVwx, m[2], '6500', 0, 4);
   const inv8 = await invoice(s8.q, s8.ha, s8.start, '6500', true);
   await api.change(stu, 'POST', `/invoices/${inv8.inv.id}/payment-status`, inv8.inv.rowVersion, { status: 'Paid', amountDue: '0', reason: 'Bank transfer received' });
   const col8 = await api.command(jkl, `/bookings/${s8.b.id}/collection`, { relatedInvoiceId: inv8.inv.id, collectionAddress: 'VWX distribution centre, Dubai' }, [201]);
@@ -618,10 +662,22 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   await api.create(bcd, '/evidence', { fileId: photo8, inspectionId: insp8.id, photoRole: 'General', caption: 'Returned in good condition' });
   const fresh8 = await api.get(efg, `/inspections/${insp8.id}`);
   await api.change(efg, 'POST', `/inspections/${insp8.id}/release-hold`, fresh8.rowVersion ?? submitted8.rowVersion, { reason: 'Passed return intake' });
+  // MQD step 2, Off Hire: the return photos and details, then Complete (locks the MQD).
+  {
+    let mqd8 = await api.get(yza, `/mqd-reports/${s8.docs.mqd.id}`);
+    for (const [i, [role, rgb]] of ([['off_photoBodyLeft', [37, 99, 235]], ['off_photoHourMeter', [22, 163, 74]]] as const).entries()) {
+      const fileId = await api.upload(yza, png(rgb[0], rgb[1], rgb[2]), `${m[2].fleetNo}-${role}.png`, 'image/png');
+      await api.create(yza, '/evidence', { fileId, mqdReportId: mqd8.id, photoRole: role, displayOrder: 10 + i });
+    }
+    mqd8 = await api.change(yza, 'PATCH', `/mqd-reports/${mqd8.id}`, mqd8.rowVersion, {
+      fields: { ...mqd8.fields, offHireJA: 'YZA', offHireHirer: 'Mr WXY', offHireDate: back8.booking?.returnedAt?.slice(0, 10) ?? today, offHireHirerSign: 'true' },
+    });
+    await api.change(yza, 'POST', `/mqd-reports/${mqd8.id}/complete`, mqd8.rowVersion);
+  }
   log('S8 returned, inspected and released');
 
   // S9 YZA Construction: returned with a failed intake (photo evidence), machine stays on hold.
-  const s9 = await onHire(cYza, m[5], 'YZA bridge works boom lift', '11000', 0, 5);
+  const s9 = await onHire(cYza, m[5], '11000', 0, 5);
   const col9 = await api.command(jkl, `/bookings/${s9.b.id}/collection`, { collectionAddress: 'YZA bridge site, Dubai' }, [201]);
   const back9 = await passThroughGate(m[5], s9.b, 'IN', { collectionNoteId: col9.collectionNote.id, arrivingFrom: 'YZA bridge site, Dubai' });
   const insp9 = back9.inspection as Json;
@@ -632,8 +688,8 @@ export async function seedBusiness(api: Api, users: Record<string, Actor>, branc
   log('S9 returned with failed intake (on hold)');
 
   // Two more customers with open quotations so every customer has activity.
-  await quote(cBcd, 'BCD office fit-out scissor lifts', '8000');
-  await phase(await quote(cGhi, 'GHI second phase boom lift', '15000'), ['TENDER']);
+  await quote(cBcd, '8000');
+  await phase(await quote(cGhi, '15000'), ['TENDER']);
   void cDef; void cAbc;
 }
 

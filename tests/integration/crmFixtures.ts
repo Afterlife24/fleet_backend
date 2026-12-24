@@ -8,13 +8,16 @@ export interface Customer { id: string; customerCode: string; rowVersion: number
 export interface Quotation { id: string; quotationNo: string; phase: string; rowVersion: number; customerId: string; amount: string }
 
 export async function newCustomer(h: Harness, a: Actor, name = `Cust ${randomUUID().slice(0, 8)}`, extra: object = {}): Promise<Customer> {
-  const res = await h.create(a, '/customers', { name, phone: '+971 4 000 0000', address: 'Dubai', ...extra });
+  const res = await h.create(a, '/customers', {
+    name, attn: 'Contact Person', email: `contact-${randomUUID().slice(0, 8)}@example.test`,
+    companyEmail: `info-${randomUUID().slice(0, 8)}@example.test`, phone: '+971 4 000 0000', address: 'Dubai', ...extra,
+  });
   expect(res.status).toBe(201);
   return res.body as Customer;
 }
 
 export async function newQuotation(h: Harness, a: Actor, customerId: string, extra: object = {}): Promise<Quotation> {
-  const res = await h.create(a, '/quotations', { customerId, opportunity: 'Boom lift hire', amount: '1000', ...extra });
+  const res = await h.create(a, '/quotations', { customerId, amount: '1000', ...extra });
   expect(res.status).toBe(201);
   return res.body as Quotation;
 }

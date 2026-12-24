@@ -33,6 +33,7 @@ export const APP_CATALOG: readonly CatalogApp[] = [
   app('map', 'Fleet Map', 'Operations', ['fleet']),
   app('gate', 'Gate Operations', 'Operations'),
   app('branches', 'Branches', 'Operations'),
+  app('machine_models', 'Models', 'Operations', ['fleet']),
   app('phi', 'PHI Inspection', 'Inspections', ['fleet']),
   app('pdi', 'PDI Inspection', 'Inspections', ['fleet']),
   app('mandatory_checks', 'Mandatory Checks', 'Inspections', ['fleet']),
@@ -41,7 +42,8 @@ export const APP_CATALOG: readonly CatalogApp[] = [
   app('lpo', 'LPO', 'Documents'),
   app('delivery_note', 'Delivery Note', 'Documents'),
   app('collection_note', 'Collection Note', 'Documents'),
-  app('third_party_services', 'Third-Party Services', 'Documents'),
+  // 'third_party_services' (Third Party Licenses) was removed: TPC certificates are on the Fleet screen. Old
+  // organization_apps rows and role app codes with that id are ignored (the list maps over this catalog).
   app('invoice', 'Invoice', 'Documents'),
   app('soa', 'SOA', 'Documents'),
   app('payment_receipt', 'Payment Receipt', 'Documents'),

@@ -21,24 +21,12 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import pg from 'pg';
 import { defaultActionsForRole, roleCodeFromName } from '../src/auth/principal.js';
-import { withDependencies } from '../src/constants/appCatalog.js';
 import { buildPgSsl } from '../src/config.js';
-
-// Same role names as the frontend (UserRole) and the server permission table (principal.ts).
-const ROLE_NAMES = [
-  'Security', 'Site Supervisor', 'Field Technician', 'PHI/PDI Checker', 'Workshop Coordinator', 'Workshop Manager',
-  'Procurement', 'Ops Executive', 'Operations Manager', 'Sales Executive', 'Sales Manager', 'Finance',
-  'Executive Manager', 'Managing Director', 'Driver', 'Operator',
-];
-// Apps backed by the API (same set the development seed activates).
-const ACTIVE_APPS = [...new Set([
-  'dashboard', 'fleet', 'quotation', 'lpo', 'crm', 'customer_ani', 'invoice',
-  'planner', 'transport', 'gate', 'delivery_note', 'collection_note', 'mqd', 'third_party_services', 'phi',
-].flatMap(withDependencies))];
-const GATING_RULES = {
-  requireQuote: true, requireHaSent: true, requireHaReceived: true, requireLpo: false,
-  blockCreditHold: true, requireTpcValid: true, warnOverdueInspection: true,
-};
+import {
+  COMPANY_ACTIVE_APPS as ACTIVE_APPS, COMPANY_GATING_RULES as GATING_RULES, COMPANY_ROLE_NAMES,
+} from '../src/modules/signup/defaults.js';
+// Shared with self sign-up (src/modules/signup).
+const ROLE_NAMES: readonly string[] = COMPANY_ROLE_NAMES;
 
 function required(name: string): string {
   const v = process.env[name];

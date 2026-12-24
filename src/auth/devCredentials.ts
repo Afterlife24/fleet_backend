@@ -2,7 +2,7 @@
 // The file is written by `npm run db:seed:demo`, is gitignored, and holds scrypt hashes, never plain passwords.
 // It is read lazily and re-read when it changes, so a reseed needs no server restart.
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 
 export const DEFAULT_DEV_CREDENTIALS_FILE = '.dev-credentials.json';
 
@@ -97,4 +97,25 @@ export function loadOrCreateDevSecret(file: string = DEFAULT_DEV_SECRET_FILE): U
   const secret = randomBytes(32);
   writeFileSync(file, `${secret.toString('hex')}\n`, { mode: 0o600 });
   return Uint8Array.from(secret);
+}
+
+/**
+ * Development only: adds a demo login to the credentials file (scrypt hash, never the password). Used by
+ * `POST /dev/signup` so self sign-up can be tried locally without Cognito. Throws when the email is taken.
+ * Written to a temp file and renamed so a reader never sees half a file.
+ */
+export function addDevCredential(file: string, email: string, userId: string, password: string): void {
+  let current: DevCredential[] = [];
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<DevCredentialFile>;
+    current = Array.isArray(raw.users) ? raw.users.filter(isCredential) : [];
+  } catch {
+    current = [];
+  }
+  const wanted = normalizeEmail(email);
+  if (current.some((c) => normalizeEmail(c.email) === wanted)) throw new Error('email_taken');
+  const next: DevCredentialFile = { users: [...current, { email: wanted, userId, ...hashDevPassword(password) }] };
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  renameSync(tmp, file);
 }
