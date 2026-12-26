@@ -404,7 +404,35 @@ async function loadAgreement(tx: TxClient, id: string, quotation: QuotationLite)
   if (a.status === 'Cancelled') {
     throw new AppError('BUSINESS_RULE', 'The hire agreement is cancelled, so it cannot be invoiced', { hireAgreementId: 'cancelled' });
   }
+  assertAgreementFilled(a);
   return a;
+}
+/** What an invoice reads from the hire agreement. A quotation starts with a blank agreement, so these may still be empty. */
+const INVOICE_AGREEMENT_FIELDS: ReadonlyArray<{ key: keyof AgreementRow; field: string; label: string }> = [
+  { key: 'equipment_name', field: 'equipmentName', label: 'Equipment name' },
+  { key: 'equipment_model', field: 'equipmentModel', label: 'Equipment model' },
+  { key: 'serial_number', field: 'serialNumber', label: 'Serial number' },
+  { key: 'delivery_location', field: 'deliveryLocation', label: 'Delivery location' },
+  { key: 'hire_start_date', field: 'hireStartDate', label: 'Hire start date' },
+  { key: 'hire_end_date', field: 'hireEndDate', label: 'Hire end date' },
+  { key: 'monthly_rental', field: 'monthlyRental', label: 'Monthly rental' },
+  { key: 'transportation_charges', field: 'transportationCharges', label: 'Transportation charges' },
+  { key: 'payment_terms', field: 'paymentTerms', label: 'Payment terms' },
+  { key: 'payment_method', field: 'paymentMethod', label: 'Payment method' },
+];
+/** Refuses to invoice a hire agreement that is not filled in, and names exactly what is missing (never a server error). */
+function assertAgreementFilled(a: AgreementRow): void {
+  const missing = INVOICE_AGREEMENT_FIELDS.filter(({ key }) => {
+    const v = a[key] as unknown;
+    return v === null || v === undefined || (typeof v === 'string' && v.trim() === '');
+  });
+  if (missing.length === 0) return;
+  throw new AppError(
+    'BUSINESS_RULE',
+    `Hire agreement ${a.agreement_no} is not filled in. Missing: ${missing.map((m) => m.label).join(', ')}. ` +
+      'Open Quotation / Hire Agreement, fill these in and save, then create the invoice again.',
+    Object.fromEntries(missing.map((m) => [m.field, 'missing_in_agreement'])),
+  );
 }
 
 async function liveAgreementOf(tx: TxClient, quotation: QuotationLite): Promise<AgreementRow> {
