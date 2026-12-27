@@ -48,9 +48,18 @@ so the app waits up to 3 minutes before asking the user to try again.
 The database accepts connections from any address on port 5432, but only over verified TLS with generated 32-character
 passwords (the Lambda has no fixed IP). Narrow `AllowedCidr` in `database.yml`, or move the Lambda into a VPC, to restrict it.
 
-### Create the first user (and company)
+### Sign-up and users
 
-Sign-in is invite only. With AWS credentials for the account:
+**New companies sign themselves up.** The Cognito user pool allows self-registration (`AllowAdminCreateUserOnly: false`
+in `infra/cognito.yml`, deployed with `aws cloudformation deploy --stack-name fleet-auth-prod --template-file infra/cognito.yml`;
+the deploy pipeline does not deploy that stack). On the sign-up page a person enters their email and password, the
+company profile, and the 6-digit code Cognito emails them. `POST /signup/complete` then creates the company and makes
+them its Managing Director. The API only accepts a login whose email Cognito has verified, and one person cannot be in
+two companies. Cognito's built-in email sender allows about 50 emails a day, so connect Amazon SES (`EmailConfiguration`
+in `cognito.yml`) before many people sign up.
+
+To create a user or company by hand (for example the first admin, or staff for an existing company), with AWS credentials
+for the account:
 
 ```powershell
 $env:AWS_REGION='ap-south-1'; $env:USER_POOL_ID='<UserPoolId of fleet-auth-prod>'
