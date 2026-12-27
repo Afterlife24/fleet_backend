@@ -2,6 +2,7 @@ import { Decimal } from 'decimal.js';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { authorize, type Principal } from '../../auth/principal.js';
+import { companyToday } from '../shared/companyDate.js';
 import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
 import { computeTotals, CURRENCY_PRECISION } from '../hireAgreements/index.js';
@@ -296,10 +297,7 @@ export function monthlyPeriodEnd(start: string, hireEnd: string): string {
   return end > hireEnd ? hireEnd : end;
 }
 
-async function today(tx: TxClient): Promise<string> {
-  const r = await tx.query<{ d: string }>("SELECT to_char((now() AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD') AS d");
-  return r.rows[0].d;
-}
+const today = companyToday;
 
 // ---------------------------------------------------------------- loading and scope
 
@@ -651,7 +649,7 @@ export function invoicesRouter(): Router {
       if (quotation.phase !== 'WON') throw new AppError('NOT_WON', 'Invoices can only be created for quotations in the Won phase');
       const agreement = await liveAgreementOf(tx, quotation);
       const active = await activeInvoices(tx, quotation.id);
-      const now = await today(tx);
+      const now = await today(tx, principal.orgId);
       const periodStart = assertBillable(agreement, active, type, now);
       const parties = await loadParties(tx, principal.orgId, quotation.customer_id);
       const first = active.length === 0;
@@ -709,7 +707,7 @@ export function invoicesRouter(): Router {
           if (quotation.phase !== 'WON') throw new AppError('NOT_WON', 'Invoices can only be created for quotations in the Won phase');
           const agreement = await loadAgreement(tx, input.hireAgreementId, quotation);
           const active = await activeInvoices(tx, quotation.id);
-          const now = await today(tx);
+          const now = await today(tx, principal.orgId);
           const expectedStart = assertBillable(agreement, active, input.invoiceType, now);
           if (input.periodStart < expectedStart) {
             throw new AppError('PERIOD_CONFLICT', 'The billing period overlaps a period that is already invoiced', { periodStart: 'overlap' });

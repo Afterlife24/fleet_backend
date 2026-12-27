@@ -5,6 +5,7 @@ import { authorize, type Principal } from '../../auth/principal.js';
 import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
 import { recordAudit } from '../shared/audit.js';
+import { companyToday } from '../shared/companyDate.js';
 import { assertInScope, branchScopeClause } from '../shared/branchScope.js';
 import { decimal, isoDate, nullableText, pick, text } from '../shared/fields.js';
 import {
@@ -27,7 +28,6 @@ const MAX_AMOUNT = new Money('1e14');
 const PHASES = ['HIRE', 'COLLECTION'] as const;
 type Phase = (typeof PHASES)[number];
 
-const todayUtc = () => new Date().toISOString().slice(0, 10);
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 const noteText = nullableText(4000);
 
@@ -965,7 +965,7 @@ export function reportsRouter(): Router {
             `INSERT INTO mqd_reports (org_id, number, booking_id, collection_note_id, phase, report_date, hirer_name,
                                       form_schema_version, fields, notes, created_by, updated_by)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11, $11) RETURNING id`,
-            [principal.orgId, number, booking.id, noteId, input.phase, input.reportDate ?? todayUtc(), input.hirerName,
+            [principal.orgId, number, booking.id, noteId, input.phase, input.reportDate ?? (await companyToday(tx, principal.orgId)), input.hirerName,
               input.formSchemaVersion, JSON.stringify(input.fields), input.notes ?? null, principal.userId],
           );
           const dto = mqdToDto(await loadScoped<MqdRow>(tx, principal, MQD_SPEC, ins.rows[0].id, false, 'documents.write'));

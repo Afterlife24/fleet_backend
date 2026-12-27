@@ -56,7 +56,7 @@ export async function createDraftAgreement(
   const ins = await tx.query<{ id: string }>(
     `INSERT INTO hire_agreements (org_id, quotation_id, customer_id, agreement_no, agreement_date, status, issuer_snapshot,
         customer_snapshot, capacity, working_height, hire_duration, created_by, updated_by)
-     VALUES ($1, $2, $3, $4, (now() AT TIME ZONE 'UTC')::date, 'Draft', $5::jsonb, $6::jsonb, '', '', '', $7, $7)
+     VALUES ($1, $2, $3, $4, (now() AT TIME ZONE (SELECT timezone FROM organizations WHERE id = $1))::date, 'Draft', $5::jsonb, $6::jsonb, '', '', '', $7, $7)
      RETURNING id`,
     [
       principal.orgId, quotation.id, quotation.customer_id, quotation.quotation_no,

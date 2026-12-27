@@ -430,7 +430,7 @@ export function hireAgreementsRouter(): Router {
                   delivery_location, hire_start_date, hire_end_date, hire_duration, monthly_rental, transportation_charges,
                   subtotal, vat_amount, total_amount, payment_terms, payment_term_days, security_deposit, payment_method,
                   created_by, updated_by)
-               VALUES ($1, $2, $3, $4, COALESCE($5::date, (now() AT TIME ZONE 'UTC')::date), $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12,
+               VALUES ($1, $2, $3, $4, COALESCE($5::date, (now() AT TIME ZONE (SELECT timezone FROM organizations WHERE id = $1))::date), $6, $7::jsonb, $8::jsonb, $9, $10, $11, $12,
                   $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $28)
                RETURNING id`,
               values,

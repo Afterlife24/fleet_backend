@@ -1018,7 +1018,7 @@ export function gateRouter(): Router {
           const ins = await tx.query<{ id: string }>(
             `INSERT INTO inspections (org_id, reference, machine_id, branch_id, booking_id, gate_movement_id, inspection_type,
                                       checklist_version, status, scheduled_on, created_by, updated_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Pending', CURRENT_DATE, $9, $9)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Pending', (now() AT TIME ZONE (SELECT timezone FROM organizations WHERE id = $1))::date, $9, $9)
              RETURNING id`,
             [principal.orgId, reference, pass.machine_id, pass.branch_id, bk.id, movementId, RETURN_INTAKE_TYPE, RETURN_INTAKE_VERSION, principal.userId],
           );

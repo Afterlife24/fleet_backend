@@ -16,6 +16,7 @@ import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
 import { recordAudit } from '../shared/audit.js';
 import { pgError } from '../shared/http.js';
+import { isTimeZone } from '../shared/companyDate.js';
 import {
   COMPANY_ACTIVE_APPS, COMPANY_DEFAULTS, COMPANY_GATING_RULES, COMPANY_ROLE_NAMES, OWNER_ROLE_NAME,
 } from './defaults.js';
@@ -38,6 +39,8 @@ export const signupSchema = z
         countryCode: z.string().trim().toUpperCase().regex(/^[A-Z]{2}$/, 'invalid'),
         phone: required(50),
         email: z.email().max(254),
+        /** IANA zone such as Asia/Dubai; the company's business dates follow it. Defaults to Asia/Dubai. */
+        timezone: z.string().trim().min(1).max(64).refine(isTimeZone, 'invalid timezone').optional(),
       })
       .strict(),
   })
@@ -70,7 +73,7 @@ async function createCompany(
   const code = companyCode(c.name);
   await tx.query('SELECT fleet_create_organization($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)', [
     orgId, code, c.name, c.tradeLicense, c.taxRegistrationNo, c.address, c.city, c.countryCode, c.phone, c.email.toLowerCase(),
-    COMPANY_DEFAULTS.timezone, COMPANY_DEFAULTS.currencyCode, COMPANY_DEFAULTS.vatRate, JSON.stringify(COMPANY_GATING_RULES),
+    c.timezone ?? COMPANY_DEFAULTS.timezone, COMPANY_DEFAULTS.currencyCode, COMPANY_DEFAULTS.vatRate, JSON.stringify(COMPANY_GATING_RULES),
   ]);
   let ownerRoleId = '';
   for (const name of COMPANY_ROLE_NAMES) {
@@ -84,7 +87,7 @@ async function createCompany(
   const branch = await tx.query<{ id: string }>(
     `INSERT INTO branches (org_id, code, name, country_code, city, address, phone, timezone)
      VALUES ($1, 'MAIN', $2, $3, $4, $5, $6, $7) RETURNING id`,
-    [orgId, `${c.city} (main)`, c.countryCode, c.city, c.address, c.phone, COMPANY_DEFAULTS.timezone],
+    [orgId, `${c.city} (main)`, c.countryCode, c.city, c.address, c.phone, c.timezone ?? COMPANY_DEFAULTS.timezone],
   );
   const user = await tx.query<{ id: string }>(
     `INSERT INTO users (id, org_id, role_id, branch_id, normalized_email, display_name, auth_provider, auth_subject, is_owner,

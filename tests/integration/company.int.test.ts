@@ -10,6 +10,7 @@ import { createAuthRuntime } from '../../src/auth/index.js';
 import { setTransactionPool } from '../../src/db/tx.js';
 import { createLogger } from '../../src/logger.js';
 import { APP_CATALOG } from '../../src/constants/appCatalog.js';
+import { companyToday } from '../../src/modules/shared/companyDate.js';
 import { appUrl, inTenant, migrateTestDb, migratorUrl, seedOrg, type SeededOrg } from './testDb.js';
 
 const ISSUER = 'https://idp.test.example/';
@@ -109,6 +110,23 @@ describe('company profile', () => {
     // The placeholder address written by user:add counts as missing.
     const reset = await change(o, 'patch', '/company', done.body.rowVersion, { address: 'Not set' });
     expect(reset.body.missingProfileFields).toEqual(['address']);
+  });
+
+  it('changes the company time zone (validated) and "today" follows it', async () => {
+    const o = await actor('profile-timezone', 'managing-director');
+    const before = await call(o, 'get', '/company');
+    expect((await change(o, 'patch', '/company', before.body.rowVersion, { timezone: 'Mars/Olympus' })).status).toBe(422);
+    const dayIn = (tz: string) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    let version = before.body.rowVersion as number;
+    // UTC+14 and UTC-11 are 25 hours apart, so their calendar dates always differ.
+    for (const tz of ['Pacific/Kiritimati', 'Pacific/Pago_Pago']) {
+      const res = await change(o, 'patch', '/company', version, { timezone: tz });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.timezone).toBe(tz);
+      version = res.body.rowVersion;
+      const today = await inTenant(migratorUrl(), o.orgId, (c) => companyToday(c as never, o.orgId));
+      expect(today, tz).toBe(dayIn(tz));
+    }
   });
 
   it('reads the profile with issuer fields, the seven gating booleans and a version header', async () => {
