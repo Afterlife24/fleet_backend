@@ -12,7 +12,8 @@ provider:
   environment:
     NODE_ENV: production
     HOST: 0.0.0.0
-    APP_PUBLIC_URL: ${env:APP_PUBLIC_URL, 'https://example.com'}
+    # Live site (sign-in links in emails). The deploy workflow sets it from the site stack; this is the fallback.
+    APP_PUBLIC_URL: ${env:APP_PUBLIC_URL, 'https://d19fig1bl2t74s.cloudfront.net'}
     # Database (stack fleet-data-prod). The password is read from Secrets Manager at runtime (src/lambda.ts).
     DB_SECRET_ARN: ${cf:fleet-data-prod.AppSecretArn}
     DB_HOST: ${cf:fleet-data-prod.DbEndpoint}
