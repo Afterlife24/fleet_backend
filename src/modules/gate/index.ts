@@ -29,8 +29,11 @@ type Answer = 'Pass' | 'Fail' | 'N/A' | 'Pending';
 
 /** Operational statuses that block a machine from becoming READY when an intake hold is released. */
 const BLOCKING_OPERATIONAL = ['Offline', 'Under Repair', 'In Workshop', 'Breakdown'] as const;
-/** Operational status a returned machine goes back to; readiness stays INTAKE_PENDING until the hold is released. */
-const YARD_STATUS = 'Available';
+/**
+ * Operational status of a machine that came back through the gate: PHI (post-hire inspection), so it does not show as
+ * Available until its intake inspection is done and the hold released (then it becomes Available, see release-hold).
+ */
+const YARD_STATUS = 'PHI';
 
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
@@ -306,6 +309,44 @@ const noteSummary = (r: NoteRow): GateCollectionNoteDto => ({
   rowVersion: Number(r.row_version),
 });
 
+/** The open collection note a collection note QR names; QR_INVALID when unknown or the number differs. */
+async function openNoteForQr(tx: TxClient, noteId: string, number: string): Promise<NoteRow> {
+  const n = await tx.query<NoteRow>(`SELECT ${NOTE_COLUMNS} FROM collection_notes WHERE id = $1`, [noteId]);
+  const note = n.rows[0];
+  if (!note || note.number !== number) throw qrInvalid();
+  if (!OPEN_NOTE_STATUSES.includes(note.status)) {
+    throw new AppError('BUSINESS_RULE', `Collection note ${note.number} is ${note.status}, so it cannot come in through the gate`, { payload: 'note_not_open' });
+  }
+  return note;
+}
+/** The booking of the delivery note a delivery note QR names; QR_INVALID when unknown. */
+async function bookingOfDeliveryNote(tx: TxClient, noteId: string): Promise<BookingRow> {
+  const d = await tx.query<{ booking_id: string }>('SELECT booking_id FROM delivery_notes WHERE id = $1', [noteId]);
+  if (!d.rows[0]) throw qrInvalid();
+  const b = await tx.query<BookingRow>(`SELECT ${BOOKING_COLUMNS} FROM bookings WHERE id = $1`, [d.rows[0].booking_id]);
+  if (!b.rows[0]) throw qrInvalid();
+  return b.rows[0];
+}
+/**
+ * The hire's MQD must be complete before its return inspection is done: the On Hire MQD with its Off Hire half saved and
+ * completed (or, for older hires, a completed collection MQD).
+ */
+async function assertMqdComplete(tx: TxClient, bookingId: string | null): Promise<void> {
+  const refuse = (detail: string) =>
+    new AppError('BUSINESS_RULE', `Complete the MQD first: ${detail}`, { mqd: 'not_complete' });
+  if (!bookingId) throw refuse('this inspection has no hire');
+  const r = await tx.query<{ number: string; phase: string; completed_at: Date | null }>(
+    'SELECT number, phase, completed_at FROM mqd_reports WHERE booking_id = $1 ORDER BY created_at',
+    [bookingId],
+  );
+  const hire = r.rows.find((m) => m.phase === 'HIRE');
+  if (hire) {
+    if (!hire.completed_at) throw refuse(`MQD ${hire.number} is waiting for the Off Hire photos and details`);
+    return;
+  }
+  if (r.rows.some((m) => m.completed_at)) return;
+  throw refuse(r.rows[0] ? `MQD ${r.rows[0].number} is not completed` : 'there is no MQD for this hire');
+}
 async function loadMachineSummary(tx: TxClient, principal: Principal, id: string, lock = false): Promise<MachineSummaryRow | undefined> {
   const res = await tx.query<MachineSummaryRow>(`SELECT ${MACHINE_SUMMARY} FROM machines WHERE id = $1${lock ? ' FOR UPDATE' : ''}`, [id]);
   const row = res.rows[0];
@@ -527,6 +568,7 @@ const passListSchema = z.object({
 const PASS_SORTS = { requestedAt: 'gp.requested_at', reference: 'gp.reference', status: 'gp.status', createdAt: 'gp.created_at' };
 
 const resolveSchema = z.object({ payload: z.string().max(512) }).strict();
+const completeScanSchema = z.object({ payload: z.string().max(512), notes: nullableText(4000).optional() }).strict();
 const reasonSchema = z.object({ reason: z.string().trim().min(1).max(500) }).strict();
 const completeSchema = z.object({ notes: nullableText(4000).optional() }).strict();
 
@@ -598,17 +640,26 @@ export function gateRouter(): Router {
     const body = await withTransaction(principal.orgId, async (tx) => {
       let machineId: string;
       let pass: PassRow | undefined;
+      // A collection note QR (Gate IN) or a delivery note QR (Gate OUT) names the exact note, so the booking is known.
+      let docNote: NoteRow | undefined;
+      let docBooking: BookingRow | undefined;
       if (parsed.kind === 'GATE_PASS') {
         const found = await tx.query<PassRow>(`SELECT ${PASS_SELECT} FROM ${PASS_FROM} WHERE gp.id = $1`, [parsed.passId]);
         pass = found.rows[0];
         if (!pass || pass.reference !== parsed.reference) throw qrInvalid();
         machineId = pass.machine_id;
+      } else if (parsed.kind === 'COLLECTION_NOTE') {
+        docNote = await openNoteForQr(tx, parsed.noteId, parsed.number);
+        machineId = docNote.machine_id;
+      } else if (parsed.kind === 'DELIVERY_NOTE') {
+        docBooking = await bookingOfDeliveryNote(tx, parsed.noteId);
+        machineId = docBooking.machine_id;
       } else {
         machineId = parsed.machineId;
       }
       const machine = await loadMachineSummary(tx, principal, machineId);
       if (!machine) throw qrInvalid();
-      if (parsed.kind === 'FLEET' && normalizeFleetNo(machine.fleet_no) !== normalizeFleetNo(parsed.fleetNo)) throw qrInvalid();
+      if (parsed.kind !== 'GATE_PASS' && normalizeFleetNo(machine.fleet_no) !== normalizeFleetNo(parsed.fleetNo)) throw qrInvalid();
       if (pass && authorize(principal, 'gate.read', { orgId: principal.orgId, branchId: pass.branch_id }) !== 'allow') throw qrInvalid();
 
       const openPasses = await loadPassesForMachine(tx, machine.id, ['Pending', 'Approved']);
@@ -626,6 +677,12 @@ export function gateRouter(): Router {
           const n = await tx.query<NoteRow>(`SELECT ${NOTE_COLUMNS} FROM collection_notes WHERE id = $1`, [pass.collection_note_id]);
           note = n.rows[0] ? noteSummary(n.rows[0]) : null;
         }
+      } else if (docNote) {
+        const b = await tx.query<BookingRow>(`SELECT ${BOOKING_COLUMNS} FROM bookings WHERE id = $1`, [docNote.booking_id]);
+        booking = b.rows[0] ? bookingSummary(b.rows[0]) : null;
+        note = noteSummary(docNote);
+      } else if (docBooking) {
+        booking = bookingSummary(docBooking);
       } else {
         // Fleet QR: the return candidate is the one booking that left and has not come back. Never "latest booking".
         const b = await tx.query<BookingRow>(
@@ -653,6 +710,8 @@ export function gateRouter(): Router {
         candidateBooking: booking,
         candidateCollectionNote: note,
         manualSelectionRequired,
+        /** IN for a collection note QR, OUT for a delivery note QR; null when the QR does not say. */
+        suggestedDirection: docNote ? 'IN' : docBooking ? 'OUT' : null,
       };
     });
     res.json(body);
@@ -713,7 +772,7 @@ export function gateRouter(): Router {
     if (!purposeOk) throw fieldError('direction', 'purpose_mismatch', 'Direction does not match the movement purpose');
     const customer = input.movementPurpose !== 'TRANSFER';
     const bookingId = input.bookingId ?? null;
-    const noteId = input.collectionNoteId ?? null;
+    let noteId = input.collectionNoteId ?? null;
     const jobId = input.transportJobId ?? null;
     if (customer && !bookingId) throw fieldError('bookingId', 'required', 'A customer movement needs the exact booking');
     if (!customer && (bookingId || noteId)) {
@@ -727,7 +786,14 @@ export function gateRouter(): Router {
     // Strict parse before any database work: a bad or foreign QR creates nothing.
     const qr = input.captureMethod === 'QR' ? parseQr(input.qrPayload) : null;
     if (qr) {
-      if (qr.orgId !== principal.orgId || qr.kind !== 'FLEET' || qr.machineId !== input.machineId.toLowerCase()) throw qrInvalid();
+      if (qr.orgId !== principal.orgId || qr.kind === 'GATE_PASS') throw qrInvalid();
+      if (qr.kind === 'FLEET' && qr.machineId !== input.machineId.toLowerCase()) throw qrInvalid();
+      // A collection note QR is a return of that note; a delivery note QR is a dispatch of that note's booking.
+      if (qr.kind === 'COLLECTION_NOTE') {
+        if (input.movementPurpose !== 'CUSTOMER_RETURN' || (noteId && noteId.toLowerCase() !== qr.noteId)) throw qrInvalid();
+        noteId = qr.noteId;
+      }
+      if (qr.kind === 'DELIVERY_NOTE' && input.movementPurpose !== 'CUSTOMER_HIRE') throw qrInvalid();
     }
 
     const result = await withTransaction(principal.orgId, (tx) =>
@@ -736,7 +802,8 @@ export function gateRouter(): Router {
         if (!machine) throw fieldError('machineId', 'not_found', 'Machine not found');
         if (!machine.active) throw fieldError('machineId', 'inactive', 'Machine is archived');
         assertWritableBranch(principal, 'gate.write', machine.branch_id);
-        if (qr?.kind === 'FLEET' && normalizeFleetNo(machine.fleet_no) !== normalizeFleetNo(qr.fleetNo)) throw qrInvalid();
+        if (qr && normalizeFleetNo(machine.fleet_no) !== normalizeFleetNo(qr.fleetNo)) throw qrInvalid();
+        if (qr?.kind === 'DELIVERY_NOTE' && (await bookingOfDeliveryNote(tx, qr.noteId)).id !== bookingId) throw qrInvalid();
 
         if (bookingId) {
           const b = await tx.query<BookingRow>(`SELECT ${BOOKING_COLUMNS} FROM bookings WHERE id = $1`, [bookingId]);
@@ -1279,6 +1346,71 @@ export function gateRouter(): Router {
     res.json(body);
   });
 
+  // The inspection team finishes a return inspection by scanning the QR on the machine once it is cleaned and repaired.
+  // Only notes are recorded (no checklist). Refused until the hire's MQD is complete (Off Hire half saved and completed).
+  // The inspection becomes done (Passed) and the machine leaves PHI: READY and Available. All or nothing.
+  router.post('/inspections/complete-scan', requireAction('inspections.write'), async (req, res) => {
+    const principal = principalWith(req, 'inspections.write');
+    const input = completeScanSchema.parse(req.body ?? {});
+    const parsed = parseQr(input.payload);
+    if (parsed.orgId !== principal.orgId) throw qrInvalid();
+    if (parsed.kind !== 'FLEET') {
+      throw new AppError('QR_INVALID', 'Scan the QR on the machine to finish its inspection', { payload: 'not_machine_qr' });
+    }
+    const out = await withTransaction(principal.orgId, async (tx) => {
+      // Read with the inspection permission (the inspection team has no gate access).
+      const mres = await tx.query<MachineSummaryRow>(`SELECT ${MACHINE_SUMMARY} FROM machines WHERE id = $1 FOR UPDATE`, [parsed.machineId]);
+      const machine = mres.rows[0];
+      if (!machine || authorize(principal, 'inspections.write', { orgId: principal.orgId, branchId: machine.branch_id }) !== 'allow') throw qrInvalid();
+      if (normalizeFleetNo(machine.fleet_no) !== normalizeFleetNo(parsed.fleetNo)) throw qrInvalid();
+      const open = await tx.query<{ id: string }>(
+        `SELECT id FROM inspections
+          WHERE machine_id = $1 AND inspection_type = $2 AND status IN ('Pending', 'In Progress')
+          ORDER BY created_at DESC LIMIT 1`,
+        [machine.id, RETURN_INTAKE_TYPE],
+      );
+      if (!open.rows[0]) {
+        throw new AppError('BUSINESS_RULE', `No inspection is waiting for ${machine.fleet_no}`, { payload: 'no_open_inspection' });
+      }
+      const before = await loadInspection(tx, principal, open.rows[0].id, { lock: true, action: 'inspections.write' });
+      await assertMqdComplete(tx, before.booking_id);
+      if ((BLOCKING_OPERATIONAL as readonly string[]).includes(machine.operational_status)) {
+        throw new AppError('BUSINESS_RULE', `${machine.fleet_no} is ${machine.operational_status}; finish that first`, { payload: 'machine_blocked' });
+      }
+      const now = new Date();
+      await versionedUpdate(tx, {
+        table: 'inspections', orgId: principal.orgId, id: before.id, expectedVersion: Number(before.row_version),
+        set: {
+          status: 'Passed', overall_result: 'Pass', started_at: before.started_at ?? now, completed_at: now,
+          inspector_user_id: before.inspector_user_id ?? principal.userId,
+          ...(input.notes !== undefined ? { notes: input.notes } : {}),
+          hold_released_by: principal.userId, hold_released_at: now, hold_release_reason: 'Inspection done (machine QR scanned)',
+          updated_at: now, updated_by: principal.userId,
+        },
+      });
+      const m = await tx.query<{ operational_status: string; readiness_status: string }>(
+        `UPDATE machines SET readiness_status = 'READY',
+                operational_status = CASE WHEN operational_status = '${YARD_STATUS}' THEN 'Available' ELSE operational_status END,
+                updated_at = now(), updated_by = $2, row_version = row_version + 1
+          WHERE id = $1
+          RETURNING operational_status, readiness_status`,
+        [machine.id, principal.userId],
+      );
+      const after = await inspectionWithResults(tx, principal, before.id);
+      await recordAudit(tx, principal.orgId, {
+        actorUserId: principal.userId, action: 'inspection.completed_by_scan', entityType: 'inspection', entityId: before.id,
+        correlationId: req.correlationId, reason: 'Machine QR scanned',
+        before: { status: before.status, machineStatus: machine.operational_status, machineReadiness: machine.readiness_status },
+        after: { status: after.status, notes: after.notes, machineStatus: m.rows[0].operational_status, machineReadiness: m.rows[0].readiness_status },
+      });
+      return {
+        inspection: after,
+        machine: { id: machine.id, fleetNo: machine.fleet_no, operationalStatus: m.rows[0].operational_status, readinessStatus: m.rows[0].readiness_status },
+      };
+    });
+    setVersionHeader(res, out.inspection.rowVersion);
+    res.json(out);
+  });
   router.post('/inspections/:id/release-hold', async (req, res) => {
     const principal = principalWith(req, 'inspections.release_hold');
     const id = uuidParam(req);
@@ -1325,12 +1457,19 @@ export function gateRouter(): Router {
       for (const o of others.rows) blockers.push(`inspection:${o.reference}:${o.status}`);
       let readiness = machine.readiness_status;
       const holdsMachine = readiness === 'INTAKE_PENDING' || readiness === 'BLOCKED';
+      let operational = machine.operational_status;
       if (blockers.length === 0 && holdsMachine) {
-        await tx.query(
-          `UPDATE machines SET readiness_status = 'READY', updated_at = now(), updated_by = $2, row_version = row_version + 1 WHERE id = $1`,
+        // The machine is ready again: a machine held in PHI since the gate becomes Available (any other status is kept).
+        const upd = await tx.query<{ operational_status: string }>(
+          `UPDATE machines SET readiness_status = 'READY',
+                  operational_status = CASE WHEN operational_status = '${YARD_STATUS}' THEN 'Available' ELSE operational_status END,
+                  updated_at = now(), updated_by = $2, row_version = row_version + 1
+            WHERE id = $1
+            RETURNING operational_status`,
           [before.machine_id, principal.userId],
         );
         readiness = 'READY';
+        operational = upd.rows[0]?.operational_status ?? operational;
       }
       const after = await inspectionWithResults(tx, principal, id);
       await recordAudit(tx, principal.orgId, {
@@ -1341,9 +1480,9 @@ export function gateRouter(): Router {
         correlationId: req.correlationId,
         reason: input.reason,
         before: { status: before.status, machineReadiness: machine.readiness_status },
-        after: { machineReadiness: readiness, blockers, evidenceCount: before.evidence_count, evidenceReviewed: input.evidenceReviewed === true },
+        after: { machineReadiness: readiness, machineStatus: operational, blockers, evidenceCount: before.evidence_count, evidenceReviewed: input.evidenceReviewed === true },
       });
-      return { inspection: after, machine: { id: before.machine_id, readinessStatus: readiness, released: readiness === 'READY' && holdsMachine, blockers } };
+      return { inspection: after, machine: { id: before.machine_id, readinessStatus: readiness, operationalStatus: operational, released: readiness === 'READY' && holdsMachine, blockers } };
     });
     setVersionHeader(res, out.inspection.rowVersion);
     res.json(out);

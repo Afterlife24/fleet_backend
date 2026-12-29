@@ -252,7 +252,7 @@ describe('T16 pending passes have no side effects; completion happens once', () 
     expect(body.booking).toMatchObject({ id: c.booking.id, status: 'Returned', returnedAt: body.movement.occurredAt });
     expect(body.inspection).toMatchObject({ status: 'Pending', bookingId: c.booking.id, inspectionType: 'Return Intake', checklistVersion: 'return-intake-v1' });
     const machine = await getMachine(h, admin, c.machine.id);
-    expect(machine).toMatchObject({ operationalStatus: 'Available', readinessStatus: 'INTAKE_PENDING' }); // not immediately usable
+    expect(machine).toMatchObject({ operationalStatus: 'PHI', readinessStatus: 'INTAKE_PENDING' }); // not Available until the intake is released
     const note = (await h.call(admin, 'get', `/collection-notes/${cn.id}`)).body.collectionNote;
     expect(note).toMatchObject({ status: 'Collected', collectedMovementId: body.movement.id, collectedAt: body.movement.occurredAt });
     const booking = await getBooking(h, admin, c.booking.id);
@@ -359,7 +359,7 @@ describe('T17 intake failure, pass and authorised, evidence-based release', () =
     const passed = await submit(checker, inspection.id, answered.body.rowVersion);
     expect(passed.status).toBe(200);
     expect(passed.body).toMatchObject({ status: 'Passed', overallResult: 'Pass' });
-    expect(await getMachine(h, admin, c.machine.id)).toMatchObject({ readinessStatus: 'INTAKE_PENDING', operationalStatus: 'Available' });
+    expect(await getMachine(h, admin, c.machine.id)).toMatchObject({ readinessStatus: 'INTAKE_PENDING', operationalStatus: 'PHI' });
 
     expect((await release(checker, inspection.id, passed.body.rowVersion, { reason: 'self' })).status).toBe(403);
     expect((await release(workshop, inspection.id, passed.body.rowVersion, { reason: '   ' })).status).toBe(422);
@@ -378,6 +378,8 @@ describe('T17 intake failure, pass and authorised, evidence-based release', () =
     const released = await release(workshop, inspection.id, passed.body.rowVersion, { reason: 'Intake passed, machine clean' });
     expect(released.status, JSON.stringify(released.body)).toBe(200);
     expect(released.body.machine).toMatchObject({ readinessStatus: 'READY', released: true });
+    expect(released.body.machine.operationalStatus).toBe('Available'); // PHI since the gate, Available once released
+    expect(await getMachine(h, admin, c.machine.id)).toMatchObject({ operationalStatus: 'Available', readinessStatus: 'READY' });
     const next = await rentalChain(h, admin);
     // Reuse the released machine for a new hire.
     const booking = await h.create(admin, '/bookings', bookingBody(c.machine.id, next.customer.id, {

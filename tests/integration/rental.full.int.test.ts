@@ -99,7 +99,7 @@ describe('T20 full rental', () => {
     expect(back.body.movement.closesMovementId).toBe(out.body.movement.id);
     expect(back.body.booking).toMatchObject({ status: 'Returned', returnedAt: back.body.movement.occurredAt });
     expect((await h.call(office, 'get', `/collection-notes/${cn.id}`)).body.collectionNote).toMatchObject({ status: 'Collected', collectedMovementId: back.body.movement.id });
-    expect(await getMachine(h, office, machine.id)).toMatchObject({ operationalStatus: 'Available', readinessStatus: 'INTAKE_PENDING' });
+    expect(await getMachine(h, office, machine.id)).toMatchObject({ operationalStatus: 'PHI', readinessStatus: 'INTAKE_PENDING' });
 
     // 7. Intake: pass the checklist, then release the hold with reason and authority.
     const inspection = back.body.inspection;

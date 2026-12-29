@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import type { Principal } from '../../auth/principal.js';
+import { authorize, type ActionCode, type Principal } from '../../auth/principal.js';
+import { requirePrincipal } from '../../auth/middleware.js';
 import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
 import { recordAudit } from '../shared/audit.js';
@@ -16,6 +17,7 @@ import { allocateNumber } from '../shared/numberAllocator.js';
 import { parsePagination, parseSort } from '../shared/pagination.js';
 import { parseIfMatch, versionedUpdate } from '../shared/rowVersion.js';
 import { JOB_COLUMNS, transportJobToDto, type JobRow, type TransportJobDto } from '../transport/index.js';
+import { collectionQrPayload, parseCollectionQr } from './qr.js';
 
 export const MQD_COLLECTION_SCHEMA_VERSION = 'collection-mqd-v1';
 const NOTE_STATUSES = ['Draft', 'Scheduled', 'Picked Up', 'Collected', 'Closed', 'Cancelled'] as const;
@@ -32,17 +34,25 @@ interface NoteRow {
   note_date: string; collection_address: string; driver_name: string; vehicle_text: string; status: NoteStatus;
   scheduled_collection_at: Date | null; picked_up_at: Date | null; collected_movement_id: string | null;
   collected_at: Date | null; closed_at: Date | null; remarks: string | null; created_at: Date; updated_at: Date; row_version: string;
+  org_id: string; fleet_no: string; picked_up_by_name: string | null; pickup_method: PickupMethod | null;
 }
+export type PickupMethod = 'QR_SCAN' | 'MANUAL';
 export interface CollectionNoteDto {
   id: string; number: string; bookingId: string; machineId: string; branchId: string; relatedInvoiceId: string | null;
   noteDate: string; collectionAddress: string; driverName: string; vehicleText: string; status: NoteStatus;
   scheduledCollectionAt: string | null; pickedUpAt: string | null; collectedMovementId: string | null;
   collectedAt: string | null; closedAt: string | null; remarks: string | null; createdAt: string; updatedAt: string; rowVersion: number;
+  /** Who marked the note Picked Up, and how (QR scan at the site, or "Mark Picked Up"). */
+  pickedUpByName: string | null; pickupMethod: PickupMethod | null;
+  /** Text of the QR printed on the collection note (see qr.ts). */
+  qrPayload: string;
 }
 const NOTE_COLUMNS = `cn.id, cn.number, cn.booking_id, cn.machine_id, b.branch_id, cn.related_invoice_id,
   to_char(cn.note_date, 'YYYY-MM-DD') AS note_date, cn.collection_address, cn.driver_name, cn.vehicle_text, cn.status,
   cn.scheduled_collection_at, cn.picked_up_at, cn.collected_movement_id, cn.collected_at, cn.closed_at, cn.remarks,
-  cn.created_at, cn.updated_at, cn.row_version`;
+  cn.created_at, cn.updated_at, cn.row_version, cn.org_id, cn.pickup_method,
+  (SELECT m.fleet_no FROM machines m WHERE m.id = cn.machine_id) AS fleet_no,
+  (SELECT u.display_name FROM users u WHERE u.id = cn.picked_up_by) AS picked_up_by_name`;
 const NOTE_FROM = 'collection_notes cn JOIN bookings b ON b.org_id = cn.org_id AND b.id = cn.booking_id';
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 export function collectionNoteToDto(r: NoteRow): CollectionNoteDto {
@@ -53,6 +63,8 @@ export function collectionNoteToDto(r: NoteRow): CollectionNoteDto {
     pickedUpAt: iso(r.picked_up_at), collectedMovementId: r.collected_movement_id, collectedAt: iso(r.collected_at),
     closedAt: iso(r.closed_at), remarks: r.remarks, createdAt: r.created_at.toISOString(), updatedAt: r.updated_at.toISOString(),
     rowVersion: Number(r.row_version),
+    pickedUpByName: r.picked_up_by_name, pickupMethod: r.pickup_method,
+    qrPayload: collectionQrPayload(r.org_id, r.id, r.number, r.fleet_no),
   };
 }
 
@@ -153,7 +165,7 @@ async function loadNote(
   tx: TxClient,
   principal: Principal,
   id: string,
-  opts: { lock?: boolean; action?: 'collection.read' | 'collection.write' } = {},
+  opts: { lock?: boolean; action?: ActionCode } = {},
 ): Promise<NoteRow> {
   // FOR UPDATE OF cn locks only the note, not the booking it is joined to.
   const res = await tx.query<NoteRow>(
@@ -181,6 +193,59 @@ async function loadBundle(tx: TxClient, note: NoteRow): Promise<CollectionBundle
     serviceReport: tps.rows[0] ? tpsToDto(tps.rows[0]) : null,
     transportJob: job.rows[0] ? transportJobToDto(job.rows[0]) : null,
   };
+}
+
+/** Who may scan a collection note: collection editors, or the people who confirm deliveries (Site Supervisor and up). */
+function scanPrincipal(req: Parameters<typeof requirePrincipal>[0]): { principal: Principal; action: ActionCode } {
+  const principal = requirePrincipal(req);
+  if (authorize(principal, 'collection.write') === 'allow') return { principal, action: 'collection.write' };
+  if (authorize(principal, 'documents.write') === 'allow' && authorize(principal, 'bookings.start_hire') === 'allow') {
+    return { principal, action: 'documents.write' };
+  }
+  throw new AppError('FORBIDDEN', 'You do not have permission for this action');
+}
+
+/**
+ * Marks a Draft or Scheduled note Picked Up (time, who, how) and shows its machine as Transport while it is on the way back
+ * (only when it is still On Hire; a machine in workshop or breakdown keeps that status). All or nothing.
+ */
+async function pickUp(
+  tx: TxClient, principal: Principal, id: string, correlationId: string,
+  opts: { method: 'QR_SCAN' | 'MANUAL'; check: (before: CollectionNoteDto) => void; action?: ActionCode },
+): Promise<CollectionBundleDto> {
+  const action = opts.action ?? 'collection.write';
+  const before = collectionNoteToDto(await loadNote(tx, principal, id, { lock: true, action }));
+  opts.check(before);
+  if (before.status !== 'Draft' && before.status !== 'Scheduled') {
+    throw new AppError(
+      'INVALID_TRANSITION',
+      before.status === 'Picked Up'
+        ? `Collection note ${before.number} is already picked up`
+        : `Cannot mark a ${before.status} collection note as picked up`,
+      { status: before.status === 'Picked Up' ? 'already_picked_up' : 'invalid_status' },
+    );
+  }
+  await versionedUpdate(tx, {
+    table: 'collection_notes', orgId: principal.orgId, id, expectedVersion: before.rowVersion,
+    set: {
+      status: 'Picked Up', picked_up_at: new Date(), picked_up_by: principal.userId, pickup_method: opts.method,
+      updated_at: new Date(), updated_by: principal.userId,
+    },
+  });
+  const machine = await tx.query<{ operational_status: string }>(
+    `UPDATE machines SET operational_status = 'Transport', updated_at = now(), updated_by = $2, row_version = row_version + 1
+      WHERE id = $1 AND operational_status = 'On Hire'
+      RETURNING operational_status`,
+    [before.machineId, principal.userId],
+  );
+  const after = await loadNote(tx, principal, id, { action });
+  await recordAudit(tx, principal.orgId, {
+    actorUserId: principal.userId, action: 'collection_note.picked_up', entityType: 'collection_note', entityId: id,
+    correlationId, reason: opts.method === 'QR_SCAN' ? 'QR scan' : 'Marked as picked up',
+    before: { status: before.status },
+    after: { status: after.status, pickedUpAt: iso(after.picked_up_at), pickupMethod: opts.method, machineTransport: (machine.rowCount ?? 0) > 0 },
+  });
+  return loadBundle(tx, after);
 }
 
 /** The invoice, when given, must be an invoice of the booking's agreement quotation. It is never required. */
@@ -512,33 +577,46 @@ export function collectionRouter(): Router {
     res.json(bundle);
   });
 
-  // Pickup is a record of the truck loading the machine. It is not a gate receipt: the booking's returned_at and billing are untouched.
+  // Pickup is a record of the truck loading the machine. It is not a gate receipt: the booking's returned_at and billing are
+  // untouched. "Mark Picked Up" and the QR scan at the site do the same thing.
   router.post('/collection-notes/:id/picked-up', async (req, res) => {
     const principal = principalWith(req, 'collection.write');
     const id = uuidParam(req);
     const expected = parseIfMatch(req.headers['if-match']);
     z.object({}).strict().parse(req.body ?? {});
+    const bundle = await withTransaction(principal.orgId, (tx) =>
+      pickUp(tx, principal, id, req.correlationId, {
+        method: 'MANUAL',
+        check: (before) => {
+          if (before.rowVersion !== expected) throw new AppError('STALE_VERSION', 'The record was changed by someone else; reload and retry');
+        },
+      }));
+    setVersionHeader(res, bundle.collectionNote.rowVersion);
+    res.json(bundle);
+  });
+  // The QR printed on the note is scanned at the customer site by anyone who may work on collection notes or confirm
+  // deliveries (any Site Supervisor, not only the one who delivered). Another company's QR is answered like an unknown one.
+  router.post('/collection-notes/confirm-scan', async (req, res) => {
+    const { principal, action } = scanPrincipal(req);
+    const { payload } = z.object({ payload: z.string().max(1024) }).strict().parse(req.body ?? {});
+    const qr = parseCollectionQr(payload);
+    if (qr.orgId !== principal.orgId) throw new AppError('QR_INVALID', 'This QR code is not for your company', { payload: 'qr_invalid' });
     const bundle = await withTransaction(principal.orgId, async (tx) => {
-      const before = collectionNoteToDto(await loadNote(tx, principal, id, { lock: true, action: 'collection.write' }));
-      if (before.rowVersion !== expected) throw new AppError('STALE_VERSION', 'The record was changed by someone else; reload and retry');
-      if (before.status !== 'Draft' && before.status !== 'Scheduled') {
-        throw new AppError('INVALID_TRANSITION', `Cannot mark a ${before.status} collection note as picked up`);
-      }
-      await versionedUpdate(tx, {
-        table: 'collection_notes', orgId: principal.orgId, id, expectedVersion: expected,
-        set: { status: 'Picked Up', picked_up_at: new Date(), updated_at: new Date(), updated_by: principal.userId },
+      const exists = await tx.query('SELECT 1 FROM collection_notes WHERE id = $1', [qr.noteId]);
+      if (exists.rowCount === 0) throw new AppError('QR_INVALID', 'This QR code is not for your company', { payload: 'qr_invalid' });
+      return pickUp(tx, principal, qr.noteId, req.correlationId, {
+        method: 'QR_SCAN',
+        action,
+        check: (before) => {
+          if (payload !== before.qrPayload) {
+            throw new AppError('QR_INVALID', 'This collection note QR does not match the note; print the collection note again', { payload: 'qr_mismatch' });
+          }
+        },
       });
-      const after = await loadNote(tx, principal, id, { action: 'collection.write' });
-      await recordAudit(tx, principal.orgId, {
-        actorUserId: principal.userId, action: 'collection_note.picked_up', entityType: 'collection_note', entityId: id,
-        correlationId: req.correlationId, before: { status: before.status }, after: { status: after.status, pickedUpAt: iso(after.picked_up_at) },
-      });
-      return loadBundle(tx, after);
     });
     setVersionHeader(res, bundle.collectionNote.rowVersion);
     res.json(bundle);
   });
-
   router.post('/collection-notes/:id/cancel', async (req, res) => {
     const principal = principalWith(req, 'collection.write');
     const id = uuidParam(req);

@@ -34,8 +34,8 @@ export const APP_CATALOG: readonly CatalogApp[] = [
   app('gate', 'Gate Operations', 'Operations'),
   app('branches', 'Branches', 'Operations'),
   app('machine_models', 'Models', 'Operations', ['fleet']),
-  app('phi', 'PHI Inspection', 'Inspections', ['fleet']),
-  app('pdi', 'PDI Inspection', 'Inspections', ['fleet']),
+  // Id kept as 'phi' so companies that installed the old PHI Inspection app keep it. PDI is no longer used.
+  app('phi', 'Inspection', 'Inspections', ['fleet']),
   app('mandatory_checks', 'Mandatory Checks', 'Inspections', ['fleet']),
   app('mqd', 'MQD', 'Inspections', ['fleet']),
   app('quotation', 'Quotation / Hire Agreement', 'Documents'),
