@@ -69,6 +69,34 @@ export async function claimIdempotencyKey(
   return { kind: 'replay', status: row.response_status, body: row.response_body };
 }
 
+/**
+ * Looks a key up without claiming it: the stored response of a completed identical request, otherwise undefined.
+ * For commands with a side effect outside the database (e.g. creating a sign-in login) that must not run again on a
+ * retry. A different request with the same key is 409 IDEMPOTENCY_CONFLICT, as in `claimIdempotencyKey`.
+ */
+export async function peekIdempotent(
+  tx: TxClient,
+  orgId: string,
+  operation: string,
+  ctx: IdempotencyContext,
+): Promise<{ status: number; body: unknown } | undefined> {
+  if (!ctx.key) return undefined;
+  const res = await tx.query<{ request_hash: string; status: string; response_status: number | null; response_body: unknown }>(
+    `SELECT request_hash, status, response_status, response_body FROM idempotency_keys
+      WHERE org_id = $1 AND operation = $2 AND key = $3`,
+    [orgId, operation, ctx.key],
+  );
+  const row = res.rows[0];
+  if (!row) return undefined;
+  if (row.request_hash !== ctx.requestHash) {
+    throw new AppError('IDEMPOTENCY_CONFLICT', 'Idempotency-Key was already used with a different request', {
+      'Idempotency-Key': 'conflict',
+    });
+  }
+  if (row.status !== 'Complete' || row.response_status === null) return undefined;
+  return { status: row.response_status, body: row.response_body };
+}
+
 /** Stores the response for replay in the same transaction. Secrets and signed URLs are redacted. */
 export async function completeIdempotencyKey(
   tx: TxClient,

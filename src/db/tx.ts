@@ -59,3 +59,12 @@ export async function withTransaction<T>(orgId: string, fn: (tx: TxClient) => Pr
   if (!defaultPool) throw new Error('withTransaction: no pool registered; call setTransactionPool first');
   return withTransactionOn(defaultPool, orgId, fn);
 }
+
+/**
+ * Runs one statement on the registered pool with no tenant context. Only for SECURITY DEFINER lookups that must run
+ * before the company is known (e.g. fleet_organization_by_code for the unauthenticated password reset).
+ */
+export async function queryWithoutTenant<R extends pg.QueryResultRow>(text: string, params: unknown[] = []): Promise<R[]> {
+  if (!defaultPool) throw new Error('queryWithoutTenant: no pool registered; call setTransactionPool first');
+  return (await defaultPool.query<R>(text, params)).rows;
+}

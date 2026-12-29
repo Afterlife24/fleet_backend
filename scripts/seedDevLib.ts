@@ -167,7 +167,11 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
     await client.query('BEGIN');
     try {
       // The identity_resolver_read policy lets the owner role find the organization before any tenant context.
-      const existing = await client.query<{ id: string }>('SELECT id FROM organizations WHERE code = $1', [SEED_ORG_CODE]);
+      // Found by its old code or by the fixture user's email (migration 0025 renumbered company codes).
+      const existing = await client.query<{ id: string }>(
+        'SELECT id FROM organizations WHERE code = $1 OR id IN (SELECT org_id FROM users WHERE normalized_email = $2)',
+        [SEED_ORG_CODE, SEED_USER_EMAIL],
+      );
       const orgId = existing.rows[0]?.id ?? randomUUID();
       await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
 
@@ -177,7 +181,7 @@ export async function runSeed(opts: SeedOptions): Promise<SeedResult> {
          VALUES ($1, $2, 'Dev Fleet Rental LLC', 'DEV-TL-0001', 'DEV-TRN-100000000000003', 'Al Quoz Industrial Area 3', 'Dubai', 'AE',
                  '+971 4 000 0000', 'info@dev-fleet.example.test', 'Asia/Dubai', 'AED', 0.05, $3::jsonb)
          ON CONFLICT (id) DO NOTHING`,
-        [orgId, SEED_ORG_CODE, JSON.stringify(GATING_RULES)],
+        [orgId, null, JSON.stringify(GATING_RULES)], // code NULL: the next sequential company code (0025)
       );
 
       const branchIds = new Map<string, string>();

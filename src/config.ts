@@ -30,6 +30,8 @@ export interface ServerConfig {
     /** Dev fixture only: JSON file with the demo users' email + scrypt password hashes. */
     devCredentialsFile?: string;
     oidc?: { issuer: string; audience: string; jwksUrl: string };
+    /** OIDC only: Amazon Cognito user pool id for the member admin calls (COGNITO_USER_POOL_ID, or USER_POOL_ID). */
+    cognitoUserPoolId?: string;
   };
   fileScanDriver: 'development-stub' | 'approved-scanner';
   limits: { jsonBodyBytes: number; shutdownTimeoutMs: number };
@@ -103,6 +105,8 @@ const envSchema = z.object({
   OIDC_ISSUER: optStr,
   OIDC_AUDIENCE: optStr,
   OIDC_JWKS_URL: optStr,
+  COGNITO_USER_POOL_ID: optStr,
+  USER_POOL_ID: optStr,
   JSON_BODY_LIMIT_BYTES: z.preprocess(blankToUndefined, z.coerce.number().int().min(1).default(1024 * 1024)),
   SHUTDOWN_TIMEOUT_MS: z.preprocess(blankToUndefined, z.coerce.number().int().min(0).default(10000)),
   FILE_SCAN_DRIVER: z.preprocess(
@@ -198,6 +202,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServerConfig {
         e.AUTH_MODE === 'oidc'
           ? { issuer: e.OIDC_ISSUER!, audience: e.OIDC_AUDIENCE!, jwksUrl: e.OIDC_JWKS_URL! }
           : undefined,
+      cognitoUserPoolId: e.AUTH_MODE === 'oidc' ? (e.COGNITO_USER_POOL_ID ?? e.USER_POOL_ID) : undefined,
     },
     fileScanDriver: e.FILE_SCAN_DRIVER,
     limits: { jsonBodyBytes: e.JSON_BODY_LIMIT_BYTES, shutdownTimeoutMs: e.SHUTDOWN_TIMEOUT_MS },

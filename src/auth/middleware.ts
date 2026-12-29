@@ -3,7 +3,8 @@ import type pg from 'pg';
 import { withTransactionOn } from '../db/tx.js';
 import { AppError } from '../errors.js';
 import type { TokenVerifier } from './oidcAdapter.js';
-import { effectiveActions, type Principal } from './principal.js';
+import { APP_CODES } from '../constants/appCatalog.js';
+import { unionActions, type Principal } from './principal.js';
 import type { AuthMode } from './types.js';
 
 declare module 'express-serve-static-core' {
@@ -24,13 +25,25 @@ interface ProfileRow {
   display_name: string;
   status: string;
   org_name: string;
+  org_code: string;
+  email: string;
+  is_owner: boolean;
+  must_change_password: boolean;
+}
+
+interface DepartmentRow {
+  id: string;
+  code: string;
   permissions: string[];
+  app_codes: string[];
+  is_primary: boolean;
 }
 
 /**
  * Resolves a provider subject to a Principal. The identity resolver runs without Tenant_Context and returns
- * only the one matching ACTIVE user; company, role and branch scope all come from the database.
- * Resolves to undefined when no active user matches.
+ * only the one matching ACTIVE user; company, departments and branch scope all come from the database.
+ * Permissions and apps are the union over the user's departments (user_departments plus the primary users.role_id);
+ * the company owner has every action and app. Resolves to undefined when no active user matches.
  */
 export async function resolvePrincipal(
   pool: pg.Pool,
@@ -44,29 +57,47 @@ export async function resolvePrincipal(
     )
   ).rows[0];
   if (!identity) return undefined;
-
-  const profile = await withTransactionOn(pool, identity.org_id, async (tx) => {
-    const res = await tx.query<ProfileRow>(
-      `SELECT u.display_name, u.status, o.name AS org_name, r.permissions
+  const loaded = await withTransactionOn(pool, identity.org_id, async (tx) => {
+    const profile = await tx.query<ProfileRow>(
+      `SELECT u.display_name, u.status, o.name AS org_name, u.org_code, u.normalized_email AS email, u.is_owner,
+              u.must_change_password
          FROM users u
-         JOIN roles r ON r.org_id = u.org_id AND r.id = u.role_id
          JOIN organizations o ON o.id = u.org_id
-        WHERE u.id = $1`,
+        WHERE u.id = $1 AND u.deleted_at IS NULL`,
       [identity.user_id],
     );
-    return res.rows[0];
+    const departments = await tx.query<DepartmentRow>(
+      `SELECT r.id, r.code, r.permissions, r.app_codes, r.id = u.role_id AS is_primary
+         FROM users u
+         JOIN roles r ON r.org_id = u.org_id
+                     AND (r.id = u.role_id OR r.id IN (SELECT d.role_id FROM user_departments d WHERE d.user_id = u.id))
+        WHERE u.id = $1
+        ORDER BY (r.id = u.role_id) DESC, r.name, r.id`,
+      [identity.user_id],
+    );
+    return { profile: profile.rows[0], departments: departments.rows };
   });
+  const profile = loaded.profile;
   if (!profile || profile.status !== 'ACTIVE') return undefined;
-
+  const departments = loaded.departments;
+  const appCodes = profile.is_owner
+    ? [...APP_CODES]
+    : APP_CODES.filter((code) => departments.some((d) => d.app_codes.includes(code)));
   return {
     userId: identity.user_id,
     displayName: profile.display_name,
     orgId: identity.org_id,
     orgName: profile.org_name,
+    orgCode: profile.org_code,
+    email: profile.email,
+    isOwner: profile.is_owner,
+    mustChangePassword: profile.must_change_password,
+    appCodes,
+    departmentIds: departments.map((d) => d.id),
     roleCode: identity.role_code,
     branchId: identity.branch_id,
     allBranches: identity.all_branches,
-    permissions: effectiveActions(identity.role_code, profile.permissions),
+    permissions: unionActions(departments, profile.is_owner),
     authMode,
   };
 }
@@ -113,3 +144,25 @@ export function requirePrincipal(req: Request): Principal {
   if (!req.principal) throw new AppError('UNAUTHENTICATED', 'Authentication required');
   return req.principal;
 }
+
+/** Requests allowed while the user still has a temporary password (see `passwordChangeGate`). */
+const ALLOWED_WITH_TEMPORARY_PASSWORD: ReadonlyArray<readonly [string, string]> = [
+  ['GET', '/session'],
+  ['POST', '/session/company-check'],
+  ['POST', '/me/password'],
+];
+
+/**
+ * After the auth middleware: a user whose password is temporary (must_change_password) may only read the session,
+ * check the company code and set a new password; every other request is 403 PASSWORD_CHANGE_REQUIRED.
+ */
+export const passwordChangeGate: RequestHandler = (req, _res, next) => {
+  const p = requirePrincipal(req);
+  if (p.mustChangePassword) {
+    const path = req.path.replace(/\/+$/, '') || '/';
+    if (!ALLOWED_WITH_TEMPORARY_PASSWORD.some(([m, pth]) => m === req.method && pth === path)) {
+      throw new AppError('PASSWORD_CHANGE_REQUIRED', 'Set a new password before you continue', { password: 'change_required' });
+    }
+  }
+  next();
+};

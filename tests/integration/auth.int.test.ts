@@ -298,11 +298,13 @@ describe('development fixture auth', () => {
 
 describe('no password authentication', () => {
   it('has no password columns and no login/password endpoints', async () => {
+    // users.must_change_password (0026) is only a flag; no password or password hash is ever stored.
     const cols = await inTenant(migratorUrl(), null, async (c) =>
       (
         await c.query(
           `SELECT table_name, column_name FROM information_schema.columns
-            WHERE table_schema = 'public' AND column_name ~* '(password|passwd|pwd)'`,
+            WHERE table_schema = 'public' AND column_name ~* '(password|passwd|pwd)'
+              AND NOT (table_name = 'users' AND column_name = 'must_change_password')`,
         )
       ).rows,
     );

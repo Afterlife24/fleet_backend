@@ -29,6 +29,7 @@ import { createVerificationAdapter } from '../src/storage/verificationAdapter.js
 import { assertSeedDatabaseName, SeedError } from './seedDevLib.js';
 import { databaseNameFromUrl } from './migrateLib.js';
 
+/** Code of demo companies seeded before migration 0025; newer ones get a sequential code (e.g. XYZ-0002) on insert. */
 export const DEMO_ORG_CODE = 'xyz-rentals';
 export const DEMO_ORG_NAME = 'XYZ Rentals LLC';
 export const DEMO_EMAIL_DOMAIN = 'xyzrentals.test';
@@ -300,7 +301,11 @@ interface Foundation {
 async function seedFoundation(client: pg.Client): Promise<Foundation> {
   await client.query('BEGIN');
   try {
-    const existing = await client.query<{ id: string }>('SELECT id FROM organizations WHERE code = $1', [DEMO_ORG_CODE]);
+    // Found by its old code or by the demo owner's email (migration 0025 renumbered company codes).
+    const existing = await client.query<{ id: string }>(
+      'SELECT id FROM organizations WHERE code = $1 OR id IN (SELECT org_id FROM users WHERE normalized_email = $2)',
+      [DEMO_ORG_CODE, demoEmail(DEMO_USERS[0])],
+    );
     const orgId = existing.rows[0]?.id ?? randomUUID();
     const created = existing.rowCount === 0;
     await client.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
@@ -318,7 +323,7 @@ async function seedFoundation(client: pg.Client): Promise<Foundation> {
                                   timezone, currency_code, vat_rate, gating_rules)
        VALUES ($1, $2, $3, 'XYZ-TL-0001', '100000000000003', 'Plot A-1, Industrial Area 1', 'Dubai', 'AE', '+971 4 000 1000',
                'info@${DEMO_EMAIL_DOMAIN}', 'Asia/Dubai', 'AED', 0.05, $4::jsonb)`,
-      [orgId, DEMO_ORG_CODE, DEMO_ORG_NAME, JSON.stringify(GATING_RULES)],
+      [orgId, null, DEMO_ORG_NAME, JSON.stringify(GATING_RULES)], // code NULL: the next sequential company code (0025)
     );
     for (const b of BRANCHES) {
       const r = await one<{ id: string }>(

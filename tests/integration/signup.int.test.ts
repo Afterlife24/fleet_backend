@@ -86,11 +86,14 @@ describe('POST /signup/complete (OIDC)', () => {
     const res = await request(app).post('/api/v1/signup/complete').set('Authorization', `Bearer ${token}`).send(input);
     expect(res.status, JSON.stringify(res.body)).toBe(201);
     expect(res.body.user).toMatchObject({ email, displayName: 'ABC Owner' });
-    expect(res.body.organization.code).toMatch(/^abc-rentals-[a-z0-9-]+-[0-9a-f]{6}$/);
+    expect(res.body.organization.code).toMatch(/^ABC-\d{4,}$/); // sequential company code (migration 0025)
 
     const session = await request(app).get('/api/v1/session').set('Authorization', `Bearer ${token}`);
     expect(session.status).toBe(200);
-    expect(session.body).toMatchObject({ role: { code: 'managing-director' }, organization: { id: res.body.organization.id }, branchScope: { allBranches: true } });
+    expect(session.body).toMatchObject({
+      role: { code: 'owner' }, user: { isOwner: true }, mustChangePassword: false,
+      organization: { id: res.body.organization.id, code: res.body.organization.code }, branchScope: { allBranches: true },
+    });
     expect(session.body.permissions).toContain('settings.manage');
 
     const company = await request(app).get('/api/v1/company').set('Authorization', `Bearer ${token}`);
@@ -107,7 +110,8 @@ describe('POST /signup/complete (OIDC)', () => {
               (SELECT count(*)::int FROM audit_events WHERE org_id = $1 AND action = 'company.signed_up') AS audits`,
       [res.body.organization.id],
     )).rows[0]);
-    expect(counts).toMatchObject({ roles: 16, branches: 1, owners: 1, audits: 1 });
+    // Only the owner's hidden role: a new company has no departments.
+    expect(counts).toMatchObject({ roles: 1, branches: 1, owners: 1, audits: 1 });
     expect(counts.apps).toBeGreaterThan(10);
   });
 
@@ -155,7 +159,7 @@ describe('POST /signup/complete (OIDC)', () => {
       await expect(client.query("INSERT INTO organizations (code, name, address, timezone, currency_code, vat_rate, gating_rules) VALUES ('x', 'x', 'x', 'Asia/Dubai', 'AED', 0, '{}')"))
         .rejects.toMatchObject({ code: '42501' });
       await expect(client.query(
-        "SELECT fleet_create_organization(gen_random_uuid(), 'y', 'y', 'tl', 'trn', 'a', 'c', 'AE', 'p', 'e@x.test', 'Asia/Dubai', 'AED', 0.05, '{}'::jsonb)",
+        "SELECT fleet_create_organization(gen_random_uuid(), 'y', 'tl', 'trn', 'a', 'c', 'AE', 'p', 'e@x.test', 'Asia/Dubai', 'AED', 0.05, '{}'::jsonb)",
       )).rejects.toMatchObject({ code: '42501' });
     } finally {
       await client.end();

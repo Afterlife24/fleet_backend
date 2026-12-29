@@ -5,20 +5,22 @@
 // for the login part. In both cases this endpoint only trusts the verified token: the login (subject) and, in
 // production, the email come from the token, never from the request body.
 //
-// One transaction creates the company (through fleet_create_organization), its roles, apps and main branch, and the
-// owner user. If anything fails nothing is left behind and the sign-up can be retried.
-import { randomBytes, randomUUID } from 'node:crypto';
+// One transaction creates the company (through fleet_create_organization, which also assigns the next sequential
+// company code such as XYZ-0001), the owner's hidden role, the apps, the main branch and the owner user. A new company
+// has no departments: the owner adds them (POST /departments). If anything fails nothing is left behind and the sign-up
+// can be retried.
+import { randomUUID } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { AuthRuntime } from '../../auth/index.js';
-import { defaultActionsForRole, roleCodeFromName } from '../../auth/principal.js';
+import { ACTION_CODES } from '../../auth/principal.js';
 import { withTransaction, type TxClient } from '../../db/tx.js';
 import { AppError } from '../../errors.js';
 import { recordAudit } from '../shared/audit.js';
 import { pgError } from '../shared/http.js';
 import { isTimeZone } from '../shared/companyDate.js';
 import {
-  COMPANY_ACTIVE_APPS, COMPANY_DEFAULTS, COMPANY_GATING_RULES, COMPANY_ROLE_NAMES, OWNER_ROLE_NAME,
+  COMPANY_ACTIVE_APPS, COMPANY_DEFAULTS, COMPANY_GATING_RULES, OWNER_ROLE_CODE, OWNER_ROLE_NAME,
 } from './defaults.js';
 
 const required = (max: number) => z.string().trim().min(1, 'required').max(max);
@@ -54,12 +56,6 @@ function bearerToken(req: Request): string | undefined {
   return /^Bearer\s+(\S+)$/i.exec(header.trim())?.[1];
 }
 
-/** Readable, unique company code: slug of the name plus a random suffix, e.g. `abc-rentals-3f9a1c`. */
-export function companyCode(name: string): string {
-  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'company';
-  return `${slug}-${randomBytes(3).toString('hex')}`;
-}
-
 interface CreatedCompany {
   organization: { id: string; code: string; name: string };
   user: { id: string; displayName: string; email: string };
@@ -70,20 +66,20 @@ async function createCompany(
   owner: { subject: string; email: string; provider: string; userId: string }, correlationId: string,
 ): Promise<CreatedCompany> {
   const c = input.company;
-  const code = companyCode(c.name);
-  await tx.query('SELECT fleet_create_organization($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)', [
-    orgId, code, c.name, c.tradeLicense, c.taxRegistrationNo, c.address, c.city, c.countryCode, c.phone, c.email.toLowerCase(),
-    c.timezone ?? COMPANY_DEFAULTS.timezone, COMPANY_DEFAULTS.currencyCode, COMPANY_DEFAULTS.vatRate, JSON.stringify(COMPANY_GATING_RULES),
-  ]);
-  let ownerRoleId = '';
-  for (const name of COMPANY_ROLE_NAMES) {
-    const roleCode = roleCodeFromName(name);
-    const role = await tx.query<{ id: string }>(
-      'INSERT INTO roles (org_id, code, name, permissions, app_codes) VALUES ($1, $2, $3, $4, $5) RETURNING id',
-      [orgId, roleCode, name, defaultActionsForRole(roleCode), COMPANY_ACTIVE_APPS],
-    );
-    if (name === OWNER_ROLE_NAME) ownerRoleId = role.rows[0].id;
-  }
+  const created = await tx.query<{ code: string }>(
+    'SELECT fleet_create_organization($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb) AS code',
+    [
+      orgId, c.name, c.tradeLicense, c.taxRegistrationNo, c.address, c.city, c.countryCode, c.phone, c.email.toLowerCase(),
+      c.timezone ?? COMPANY_DEFAULTS.timezone, COMPANY_DEFAULTS.currencyCode, COMPANY_DEFAULTS.vatRate, JSON.stringify(COMPANY_GATING_RULES),
+    ],
+  );
+  const code = created.rows[0].code;
+  // The owner's own role: every action, hidden from the departments list (roles.is_owner_role).
+  const ownerRole = await tx.query<{ id: string }>(
+    'INSERT INTO roles (org_id, code, name, permissions, app_codes, is_owner_role) VALUES ($1, $2, $3, $4, $5, true) RETURNING id',
+    [orgId, OWNER_ROLE_CODE, OWNER_ROLE_NAME, [...ACTION_CODES], COMPANY_ACTIVE_APPS],
+  );
+  const ownerRoleId = ownerRole.rows[0].id;
   const branch = await tx.query<{ id: string }>(
     `INSERT INTO branches (org_id, code, name, country_code, city, address, phone, timezone)
      VALUES ($1, 'MAIN', $2, $3, $4, $5, $6, $7) RETURNING id`,
@@ -96,6 +92,7 @@ async function createCompany(
     [owner.userId, orgId, ownerRoleId, branch.rows[0].id, owner.email, input.displayName, owner.provider, owner.subject],
   );
   const userId = user.rows[0].id;
+  await tx.query('INSERT INTO user_departments (org_id, user_id, role_id, created_by) VALUES ($1, $2, $3, $2)', [orgId, userId, ownerRoleId]);
   for (const app of COMPANY_ACTIVE_APPS) {
     await tx.query(
       'INSERT INTO organization_apps (org_id, app_code, active, onboarded, created_by, updated_by) VALUES ($1, $2, true, true, $3, $3)',
@@ -165,8 +162,7 @@ export function signupRouter(auth: AuthRuntime): Router {
       if (constraint === 'uq_users_auth_subject') {
         throw new AppError('DUPLICATE', 'This account already belongs to a company. Sign in instead.', { account: 'already_registered' });
       }
-      if (constraint !== 'organizations_code_key') throw err;
-      created = await attempt(); // random company-code suffix collided: one retry with a new code
+      throw err;
     }
     res.status(201).json(created);
   });

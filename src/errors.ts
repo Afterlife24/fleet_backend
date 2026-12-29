@@ -7,7 +7,9 @@ export type ErrorCode =
   | 'QR_INVALID' | 'STORAGE_NOT_CONFIGURED' | 'SERVICE_UNAVAILABLE'
   | 'PAYLOAD_TOO_LARGE' | 'PRECONDITION_REQUIRED' | 'INTERNAL_ERROR'
   // Stage 2+ business rules.
-  | 'BOOKING_CONFLICT' | 'REOPEN_REQUIRED' | 'NOT_WON' | 'PERIOD_CONFLICT' | 'BUSINESS_RULE';
+  | 'BOOKING_CONFLICT' | 'REOPEN_REQUIRED' | 'NOT_WON' | 'PERIOD_CONFLICT' | 'BUSINESS_RULE'
+  // Members: a temporary password must be replaced before anything else.
+  | 'PASSWORD_CHANGE_REQUIRED';
 
 /** The single code -> HTTP status table (Requirement 2.15). */
 export const STATUS_BY_CODE: Record<ErrorCode, number> = {
@@ -39,6 +41,8 @@ export const STATUS_BY_CODE: Record<ErrorCode, number> = {
   PERIOD_CONFLICT: 409,
   /** A documented business precondition is not met (message says which). */
   BUSINESS_RULE: 422,
+  /** The signed-in user still has a temporary password: POST /me/password first. */
+  PASSWORD_CHANGE_REQUIRED: 403,
 };
 
 export class AppError extends Error {

@@ -19,6 +19,8 @@ export interface AppOptions {
   auth?: AuthRuntime;
   /** File storage dependencies; the files API is not mounted when omitted. */
   files?: FilesDeps;
+  /** Base URL of the web app (APP_PUBLIC_URL), for links in emails. */
+  appPublicUrl?: string;
 }
 
 /** JSON body parser with an exact byte limit; oversize => 413 via the error middleware. */
@@ -45,7 +47,7 @@ export function createApp(opts: AppOptions): Express {
   app.use(bodyLimit(opts.jsonBodyBytes));
 
   // 1. Business routes first (Requirement 2.1).
-  app.use('/api/v1', createApiRouter({ dbProbe: opts.dbProbe, auth: opts.auth, files: opts.files }));
+  app.use('/api/v1', createApiRouter({ dbProbe: opts.dbProbe, auth: opts.auth, files: opts.files, appPublicUrl: opts.appPublicUrl }));
 
   // 2. Any other /api/ path is a JSON 404, never index.html (2.5).
   app.use('/api', (req, _res, next) => {

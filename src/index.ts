@@ -65,6 +65,7 @@ const app = createApp({
   frontendDir,
   auth,
   files,
+  appPublicUrl: config.appPublicUrl,
 });
 
 const server = app.listen(config.port, config.host, () => {

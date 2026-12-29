@@ -25,6 +25,8 @@ provider:
     OIDC_ISSUER: ${cf:fleet-auth-prod.Issuer}
     OIDC_AUDIENCE: ${cf:fleet-auth-prod.ClientId}
     OIDC_JWKS_URL: ${cf:fleet-auth-prod.JwksUrl}
+    # Members: the API creates member logins and sets passwords with the Cognito admin API (src/auth/loginAdmin.ts).
+    COGNITO_USER_POOL_ID: ${cf:fleet-auth-prod.UserPoolId}
     STORAGE_DRIVER: s3
     S3_BUCKET: !Ref UploadsBucket
     S3_KEY_PREFIX: uploads/
@@ -48,6 +50,14 @@ provider:
         - Effect: Allow
           Action: secretsmanager:GetSecretValue
           Resource: ${cf:fleet-data-prod.AppSecretArn}
+        # Member logins (POST /users, resend invite, password change and reset) in the fleet-auth-prod user pool only.
+        - Effect: Allow
+          Action:
+            - cognito-idp:AdminCreateUser
+            - cognito-idp:AdminSetUserPassword
+            - cognito-idp:AdminGetUser
+            - cognito-idp:AdminDeleteUser
+          Resource: arn:aws:cognito-idp:${aws:region}:${aws:accountId}:userpool/${cf:fleet-auth-prod.UserPoolId}
 
 functions:
   api:

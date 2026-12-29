@@ -166,11 +166,34 @@ export function effectiveActions(roleCode: string, storedPermissions: readonly s
   return defaultActionsForRole(roleCode);
 }
 
+/**
+ * Union of the effective actions of every department (role) a user belongs to. The company owner has every action.
+ */
+export function unionActions(roles: readonly { code: string; permissions: readonly string[] }[], isOwner = false): ActionCode[] {
+  if (isOwner) return [...ACTION_CODES];
+  const out = new Set<ActionCode>();
+  for (const r of roles) for (const a of effectiveActions(r.code, r.permissions)) out.add(a);
+  return ACTION_CODES.filter((a) => out.has(a));
+}
+
 export interface Principal {
   userId: string;
   displayName: string;
   orgId: string;
   orgName: string;
+  /** The company code (organizations.code = users.org_code), e.g. XYZ-0001. */
+  orgCode?: string;
+  /** users.normalized_email */
+  email?: string;
+  /** The company owner (users.is_owner): every action and app. */
+  isOwner?: boolean;
+  /** A temporary password is set: only the session, company check and password change are allowed. */
+  mustChangePassword?: boolean;
+  /** Union of the app codes of the user's departments (every catalog app for the owner). */
+  appCodes?: string[];
+  /** The departments (roles) the user belongs to; the primary one first. */
+  departmentIds?: string[];
+  /** Code of the primary role (users.role_id). */
   roleCode: string;
   /** The user's own branch; null when the user has no branch. */
   branchId: string | null;

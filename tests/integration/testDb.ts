@@ -9,9 +9,12 @@ import { assertTestDatabase } from './dbGuard.js';
 
 export const MIGRATIONS_DIR = path.resolve(import.meta.dirname, '..', '..', 'migrations');
 
-/** The 38 business tables: the 37 of DATABASE_DESIGN.md plus licenses (migration 0017) (schema_migrations is deployment metadata, not one of them). */
+/**
+ * The 40 business tables: the 37 of DATABASE_DESIGN.md plus licenses (migration 0017), user_departments and
+ * password_reset_codes (0026) (schema_migrations is deployment metadata, not one of them).
+ */
 export const BUSINESS_TABLES = [
-  'organizations', 'branches', 'roles', 'users', 'organization_apps', 'custom_field_definitions',
+  'organizations', 'branches', 'roles', 'users', 'user_departments', 'password_reset_codes', 'organization_apps', 'custom_field_definitions',
   'customers', 'machine_models', 'machines', 'machine_documents', 'licenses',
   'quotations', 'quotation_phase_history', 'hire_agreements', 'customer_lpos', 'bookings',
   'invoices', 'invoice_lines',

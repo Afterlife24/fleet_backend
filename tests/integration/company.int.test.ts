@@ -1,12 +1,16 @@
 // Task 10.9: company profile, branches, roles, users, apps and custom fields against fleet_test
 // with the runtime role (fleet_app, RLS) and the real auth middleware (OIDC with a local test JWKS).
 import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type CryptoKey, type JWTVerifyGetKey } from 'jose';
 import pg from 'pg';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../../src/app.js';
 import { createAuthRuntime } from '../../src/auth/index.js';
+import { createDevLoginAdmin } from '../../src/auth/loginAdmin.js';
 import { setTransactionPool } from '../../src/db/tx.js';
 import { createLogger } from '../../src/logger.js';
 import { APP_CATALOG } from '../../src/constants/appCatalog.js';
@@ -67,6 +71,8 @@ let admin: Actor; // managing-director: every company-area permission
 let other: Actor; // another company
 let plain: Actor; // driver: company.read only
 
+// Members get real logins (POST /users); this oidc-mode app uses the dev credentials file instead of Cognito.
+const loginDir = mkdtempSync(path.join(tmpdir(), 'fleet-company-logins-'));
 beforeAll(async () => {
   await migrateTestDb();
   pool = new pg.Pool({ connectionString: appUrl(), max: 5 });
@@ -81,7 +87,7 @@ beforeAll(async () => {
       auth: { mode: 'oidc', allowDevAuth: false, oidc: { issuer: ISSUER, audience: AUDIENCE, jwksUrl: 'https://idp.test.example/jwks.json' } },
     },
     pool,
-    { oidcKeyResolver: jwks },
+    { oidcKeyResolver: jwks, loginAdmin: createDevLoginAdmin(path.join(loginDir, 'creds.json')) },
   );
   app = createApp({ logger: createLogger({ level: 'silent' }), dbProbe: async () => {}, jsonBodyBytes: 100_000, auth });
   admin = await actor('company-admin', 'managing-director');
@@ -92,6 +98,7 @@ beforeAll(async () => {
 afterAll(async () => {
   setTransactionPool(undefined);
   await pool.end();
+  rmSync(loginDir, { recursive: true, force: true });
 });
 
 describe('company profile', () => {
@@ -280,21 +287,21 @@ describe('roles and users', () => {
 
   it('creates a user with one role and a normalized unique email; duplicates are 409', async () => {
     const o = await actor('users-create', 'managing-director');
-    const body = { email: '  New.User@Example.COM ', displayName: 'New User', roleId: o.roleId, branchId: o.branchId };
+    const body = { email: '  New.User@Example.COM ', displayName: 'New User', departmentIds: [o.roleId], branchId: o.branchId };
     const noKey = await call(o, 'post', '/users').send(body);
     expect(noKey.status).toBe(422);
 
     const key = randomUUID();
     const created = await create(o, '/users', body, key);
     expect(created.status).toBe(201);
-    expect(created.body).toMatchObject({ email: 'new.user@example.com', roleId: o.roleId, branchId: o.branchId, status: 'ACTIVE' });
+    expect(created.body).toMatchObject({ email: 'new.user@example.com', roleId: o.roleId, departmentIds: [o.roleId], branchId: o.branchId, status: 'ACTIVE', mustChangePassword: true });
     expect((await create(o, '/users', body, key)).body.id).toBe(created.body.id);
 
     const dup = await create(o, '/users', { ...body, email: 'NEW.user@example.com' });
     expect(dup.status).toBe(409);
     expect(dup.body.fieldErrors.email).toBe('duplicate');
 
-    expect((await create(o, '/users', { ...body, email: 'x@example.com', roleId: other.roleId })).status).toBe(422);
+    expect((await create(o, '/users', { ...body, email: 'x@example.com', departmentIds: [other.roleId] })).status).toBe(422);
     expect((await create(plain, '/users', body)).status).toBe(403);
   });
 
@@ -303,10 +310,10 @@ describe('roles and users', () => {
     const branch2 = (await create(o, '/branches', { code: 'B2', name: 'B2', countryCode: 'AE', city: 'Dubai', address: 'A', timezone: 'Asia/Dubai' })).body;
     const role2 = randomUUID();
     await sql(o, "INSERT INTO roles (id, org_id, code, name, permissions, app_codes) VALUES ($1, $2, 'sales-manager', 'Sales Manager', '{}', '{}')", [role2, o.orgId]);
-    const user = (await create(o, '/users', { email: `u-${randomUUID()}@example.com`, displayName: 'Mover', roleId: o.roleId, branchId: o.branchId })).body;
+    const user = (await create(o, '/users', { email: `u-${randomUUID()}@example.com`, displayName: 'Mover', departmentIds: [o.roleId], branchId: o.branchId })).body;
 
-    expect((await call(o, 'patch', `/users/${user.id}`).send({ roleId: role2 })).status).toBe(428);
-    const moved = await change(o, 'patch', `/users/${user.id}`, user.rowVersion, { roleId: role2, branchId: branch2.id });
+    expect((await call(o, 'patch', `/users/${user.id}`).send({ departmentIds: [role2] })).status).toBe(428);
+    const moved = await change(o, 'patch', `/users/${user.id}`, user.rowVersion, { departmentIds: [role2], branchId: branch2.id });
     expect(moved.status).toBe(200);
     expect(moved.body).toMatchObject({ roleId: role2, roleCode: 'sales-manager', branchId: branch2.id });
     expect((await change(o, 'patch', `/users/${user.id}`, user.rowVersion, { displayName: 'Stale' })).status).toBe(409);
@@ -330,7 +337,7 @@ describe('roles and users', () => {
   });
 
   it('hides users of another company (404) and denies a role without users.manage (403)', async () => {
-    const theirs = (await create(other, '/users', { email: `t-${randomUUID()}@example.com`, displayName: 'Theirs', roleId: other.roleId })).body;
+    const theirs = (await create(other, '/users', { email: `t-${randomUUID()}@example.com`, displayName: 'Theirs', departmentIds: [other.roleId] })).body;
     expect((await call(admin, 'get', `/users/${theirs.id}`)).status).toBe(404);
     expect((await change(admin, 'patch', `/users/${theirs.id}`, 1, { displayName: 'Hijack' })).status).toBe(404);
     expect((await change(admin, 'patch', `/users/${theirs.id}/status`, 1, { status: 'INACTIVE' })).status).toBe(404);

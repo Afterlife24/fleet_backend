@@ -48,15 +48,16 @@ export interface DevCredentialStore {
 
 /** A missing, unreadable or malformed file behaves as an empty store (nobody can sign in with a password). */
 export function createDevCredentialStore(file: string | undefined): DevCredentialStore {
-  let cache: { mtimeMs: number; size: number; list: DevCredential[] } | null = null;
+  let cache: { mtimeMs: number; size: number; ino: number; list: DevCredential[] } | null = null;
   const load = (): DevCredential[] => {
     if (!file) return [];
     try {
       const st = statSync(file);
-      if (cache && cache.mtimeMs === st.mtimeMs && cache.size === st.size) return cache.list;
+      // Every write renames a new file into place, so the inode changes even when size and mtime do not.
+      if (cache && cache.mtimeMs === st.mtimeMs && cache.size === st.size && cache.ino === st.ino) return cache.list;
       const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<DevCredentialFile>;
       const list = Array.isArray(raw.users) ? raw.users.filter(isCredential) : [];
-      cache = { mtimeMs: st.mtimeMs, size: st.size, list };
+      cache = { mtimeMs: st.mtimeMs, size: st.size, ino: st.ino, list };
       return list;
     } catch {
       cache = null;
@@ -105,17 +106,48 @@ export function loadOrCreateDevSecret(file: string = DEFAULT_DEV_SECRET_FILE): U
  * Written to a temp file and renamed so a reader never sees half a file.
  */
 export function addDevCredential(file: string, email: string, userId: string, password: string): void {
-  let current: DevCredential[] = [];
-  try {
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<DevCredentialFile>;
-    current = Array.isArray(raw.users) ? raw.users.filter(isCredential) : [];
-  } catch {
-    current = [];
-  }
+  const current = readCredentials(file);
   const wanted = normalizeEmail(email);
   if (current.some((c) => normalizeEmail(c.email) === wanted)) throw new Error('email_taken');
-  const next: DevCredentialFile = { users: [...current, { email: wanted, userId, ...hashDevPassword(password) }] };
+  writeCredentials(file, [...current, { email: wanted, userId, ...hashDevPassword(password) }]);
+}
+
+function readCredentials(file: string): DevCredential[] {
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<DevCredentialFile>;
+    return Array.isArray(raw.users) ? raw.users.filter(isCredential) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Written to a temp file and renamed so a reader never sees half a file. */
+function writeCredentials(file: string, users: DevCredential[]): void {
+  const next: DevCredentialFile = { users };
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
   renameSync(tmp, file);
+}
+
+/**
+ * Development only: sets the password of the login with this user id (the old password stops working). When the user
+ * has no login yet (for example the DEV_AUTH_USER_ID fixture user) one is added with `email`. Throws `email_taken`
+ * when another login already uses the email.
+ */
+export function setDevCredentialPassword(file: string, userId: string, email: string, password: string): void {
+  const current = readCredentials(file);
+  const id = userId.toLowerCase();
+  const wanted = normalizeEmail(email);
+  if (current.some((c) => c.userId.toLowerCase() !== id && normalizeEmail(c.email) === wanted)) throw new Error('email_taken');
+  const entry: DevCredential = { email: wanted, userId: id, ...hashDevPassword(password) };
+  const exists = current.some((c) => c.userId.toLowerCase() === id);
+  writeCredentials(file, exists ? current.map((c) => (c.userId.toLowerCase() === id ? entry : c)) : [...current, entry]);
+}
+
+/** Development only: removes the login with this user id (undoes `addDevCredential` when the user row was not created). */
+export function removeDevCredential(file: string, userId: string): void {
+  const current = readCredentials(file);
+  const id = userId.toLowerCase();
+  const next = current.filter((c) => c.userId.toLowerCase() !== id);
+  if (next.length !== current.length) writeCredentials(file, next);
 }

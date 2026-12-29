@@ -142,7 +142,7 @@ const DUPLICATE_CODE = { uq_branches_code: 'code' };
 
 async function assertManager(tx: TxClient, managerUserId: string | null | undefined): Promise<void> {
   if (!managerUserId) return;
-  const res = await tx.query('SELECT 1 FROM users WHERE id = $1', [managerUserId]);
+  const res = await tx.query('SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL', [managerUserId]);
   if (res.rowCount === 0) throw new AppError('VALIDATION_ERROR', 'Manager not found', { managerUserId: 'not_found' });
 }
 

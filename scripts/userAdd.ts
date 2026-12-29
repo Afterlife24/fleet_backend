@@ -34,7 +34,6 @@ function required(name: string): string {
   return v;
 }
 
-const slug = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 
 async function cognitoSub(email: string, password: string): Promise<string> {
   const client = new CognitoIdentityProviderClient({});
@@ -71,8 +70,9 @@ async function main(): Promise<void> {
   const roleName = values.role?.trim() ?? 'Managing Director';
   if (!ROLE_NAMES.includes(roleName)) throw new Error(`--role must be one of: ${ROLE_NAMES.join(', ')}`);
   const company = values.company?.trim();
-  const orgCode = values['org-code']?.trim() || (company ? slug(company) : undefined);
-  if (!orgCode) throw new Error('--company (or --org-code for an existing company) is required');
+  // Company codes are sequential (XYZ-0001, migration 0025): an existing company is found by --org-code, or by its name.
+  let orgCode = values['org-code']?.trim().toUpperCase();
+  if (!orgCode && !company) throw new Error('--company (or --org-code for an existing company) is required');
   const password = required('USER_PASSWORD');
 
   const dbName = process.env.DB_NAME || 'fleet';
@@ -91,17 +91,22 @@ async function main(): Promise<void> {
   try {
     await db.query('BEGIN');
     // The migration role may look an organization up by code before any tenant context (identity_resolver_read policy).
-    let orgId = (await db.query<{ id: string }>('SELECT id FROM organizations WHERE code = $1', [orgCode])).rows[0]?.id;
+    const found = orgCode
+      ? await db.query<{ id: string; code: string }>('SELECT id, code FROM organizations WHERE code = $1', [orgCode])
+      : await db.query<{ id: string; code: string }>('SELECT id, code FROM organizations WHERE lower(name) = lower($1) ORDER BY created_at LIMIT 1', [company]);
+    let orgId = found.rows[0]?.id;
+    orgCode = found.rows[0]?.code ?? orgCode;
     if (!orgId) {
       if (!company) throw new Error(`Company "${orgCode}" does not exist; pass --company "<name>" to create it`);
       orgId = (await db.query<{ id: string }>('SELECT gen_random_uuid() AS id')).rows[0].id;
       await db.query("SELECT set_config('app.org_id', $1, true)", [orgId]);
-      await db.query(
-        `INSERT INTO organizations (id, code, name, address, timezone, currency_code, vat_rate, gating_rules)
-         VALUES ($1, $2, $3, 'Not set', $4, $5, $6, $7::jsonb)`,
-        [orgId, orgCode, company, values.timezone ?? 'Asia/Dubai', (values.currency ?? 'AED').toUpperCase(), values.vat ?? '0.05',
+      // code left out: the next sequential company code is assigned on insert.
+      orgCode = (await db.query<{ code: string }>(
+        `INSERT INTO organizations (id, name, address, timezone, currency_code, vat_rate, gating_rules)
+         VALUES ($1, $2, 'Not set', $3, $4, $5, $6::jsonb) RETURNING code`,
+        [orgId, company, values.timezone ?? 'Asia/Dubai', (values.currency ?? 'AED').toUpperCase(), values.vat ?? '0.05',
           JSON.stringify(GATING_RULES)],
-      );
+      )).rows[0].code;
       for (const name of ROLE_NAMES) {
         const code = roleCodeFromName(name);
         await db.query(

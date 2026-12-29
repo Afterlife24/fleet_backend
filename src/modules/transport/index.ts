@@ -85,7 +85,7 @@ async function loadDriver(tx: TxClient, principal: Principal, id: string, opts: 
 
 async function requireUser(tx: TxClient, userId: string | null | undefined): Promise<void> {
   if (!userId) return;
-  const res = await tx.query('SELECT 1 FROM users WHERE id = $1', [userId]);
+  const res = await tx.query('SELECT 1 FROM users WHERE id = $1 AND deleted_at IS NULL', [userId]);
   if (res.rowCount === 0) throw new AppError('VALIDATION_ERROR', 'User not found', { userId: 'not_found' });
 }
 

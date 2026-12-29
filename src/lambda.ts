@@ -47,6 +47,7 @@ const app = createApp({
     maxUploadBytes: config.storage.maxUploadBytes,
     environment: config.nodeEnv,
   },
+  appPublicUrl: config.appPublicUrl,
 });
 
 // PDFs and images (for example /files/:id/content) must go back base64-encoded, or their bytes are corrupted.
